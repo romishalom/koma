@@ -1,0 +1,14 @@
+[package]
+name = "koma"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight bytecode virtual machine, designed for the Fuji programming language and ecosystem."
+license = "MIT"
+readme = "README.md"
+author = "Romi Shalom<romishalom01@gmail.com>"
+repository = "https://github.com/romishalom/koma"
+documentation = "https://docs.rs/koma"
+keywords = ["virtual-machine", "vm", "fuji", "bytecode", "runtime"]
+categories = ["command-line-utilities", "compilers", "parser-implementations"]
+
+[dependencies]
