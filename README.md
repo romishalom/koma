@@ -23,7 +23,7 @@ A stack-based virtual machine and bytecode toolchain for **Koma**, written in Ru
 ## Project Layout
 
 ```text
-koma-vm/
+koma/
 ├── Cargo.toml
 ├── src/
 │   ├── main.rs
