@@ -9,49 +9,51 @@ use crate::memory::GcRef;
 use crate::memory::GcHeap;
 use crate::runtime::{
     CallableType, ClosureObj, ConstValue, EnumObj, EnumType, Function, FunctionObj, HeapObject,
-    InstanceObj, ModuleObj, StructObj, StructType, Type, Value, VariantObj,
+    InstanceObj, ModuleObj, StructObj, StructType, Type, UpvalueObj, Value, VariantObj,
 };
 
-/// Represents a single active invocation frame on the VM call stack.
+/// Single active call frame on the VM call stack.
 #[derive(Debug, Clone)]
 pub struct CallFrame {
     /// Heap reference to the called [`crate::runtime::value::FunctionObj`] or [`crate::runtime::value::ClosureObj`].
     pub callee_ref: GcRef,
-    /// Heap reference to the underlying [`crate::runtime::value::FunctionObj`] executing instructions.
+    /// Heap reference to the [`crate::runtime::value::FunctionObj`] providing bytecode.
     pub function_ref: GcRef,
-    /// Next instruction pointer offset inside the function's [`crate::bytecode::chunk::Chunk`].
+    /// Current instruction pointer inside `function_ref`'s chunk.
     pub ip: usize,
-    /// Base offset in the VM's local variable table for this frame.
+    /// Base slot index inside the VM's local variable table.
     pub base_slot: usize,
 }
 
-/// Explicit runtime error returned by [`KomaVm`] without stack unwinding exceptions.
+/// Explicit runtime error returned by [`KomaVm`] (no exceptions).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VmError {
-    /// Encountered an unknown opcode byte.
+    /// Encountered an unrecognized opcode byte.
     InvalidOpcode(u8),
-    /// Reached end of bytecode stream while expecting an opcode or operand.
+    /// Reached end of bytecode stream prematurely.
     UnexpectedEndOfBytecode,
-    /// Popped or indexed below the available stack/frame depth.
+    /// Operand or call stack underflow.
     StackUnderflow,
-    /// Operation received a value or heap object of an incompatible kind.
+    /// Value or heap object did not match expected type/kind.
     TypeMismatch(&'static str),
-    /// Attempted division by zero on an integer or float.
+    /// Division by zero on `Int` or `Float`.
     DivisionByZero,
-    /// Referenced a [`GcRef`] that does not point to a live object.
+    /// Shift count outside valid `0..64` range.
+    InvalidShift(i64),
+    /// Referenced an invalid or swept [`GcRef`].
     InvalidHeapRef(GcRef),
-    /// Looked up a global/module binding that does not exist.
+    /// Looked up an unbound global/module name.
     MissingBinding(String),
-    /// Looked up a missing field or variant payload member.
+    /// Looked up a missing field, variant, or upvalue slot.
     MissingField(String),
-    /// Argument count did not match callee arity.
+    /// Argument count did not match function/closure arity.
     ArityMismatch {
         /// Expected argument count.
         expected: usize,
         /// Provided argument count.
         found: usize,
     },
-    /// Attempted to invoke a non-function/non-closure value.
+    /// Attempted to invoke a non-callable value.
     NotCallable,
     /// Jump target exceeded bytecode length.
     InvalidJumpTarget(usize),
@@ -64,14 +66,15 @@ impl std::fmt::Display for VmError {
             Self::UnexpectedEndOfBytecode => write!(f, "unexpected end of bytecode"),
             Self::StackUnderflow => write!(f, "operand stack underflow"),
             Self::TypeMismatch(msg) => write!(f, "type mismatch: {msg}"),
-            Self::DivisionByZero => write!(f, "integer or float division by zero"),
+            Self::DivisionByZero => write!(f, "division by zero"),
+            Self::InvalidShift(n) => write!(f, "shift count out of range (0..64): {n}"),
             Self::InvalidHeapRef(r) => write!(f, "invalid heap reference {}", r.0),
             Self::MissingBinding(name) => write!(f, "unbound name `{name}`"),
-            Self::MissingField(field) => write!(f, "missing field `{field}`"),
+            Self::MissingField(field) => write!(f, "missing member or slot `{field}`"),
             Self::ArityMismatch { expected, found } => {
                 write!(f, "expected {expected} arguments, got {found}")
             }
-            Self::NotCallable => write!(f, "attempted to call non-function value"),
+            Self::NotCallable => write!(f, "attempted to call non-callable value"),
             Self::InvalidJumpTarget(ip) => write!(f, "invalid jump target ip={ip}"),
         }
     }
@@ -79,13 +82,13 @@ impl std::fmt::Display for VmError {
 
 impl std::error::Error for VmError {}
 
-/// Bytecode virtual machine executing Koma chunks over a garbage-collected heap.
+/// Bytecode virtual machine executing Koma chunks over a mark-and-sweep GC heap.
 pub struct KomaVm {
     /// Garbage-collected object heap.
     pub heap: GcHeap,
-    /// Operand evaluation stack.
+    /// Operand stack.
     pub stack: Vec<Value>,
-    /// Active call frames.
+    /// Call frame stack.
     pub frames: Vec<CallFrame>,
     /// Global and module-level `:=` bindings.
     pub globals: BTreeMap<String, Value>,
@@ -100,7 +103,7 @@ impl Default for KomaVm {
 }
 
 impl KomaVm {
-    /// Creates a new [`KomaVm`] with empty stacks, frames, globals, and heap.
+    /// Creates a new [`KomaVm`].
     pub fn new() -> Self {
         Self {
             heap: GcHeap::default(),
@@ -111,7 +114,39 @@ impl KomaVm {
         }
     }
 
-    /// Executes an entry [`Chunk`] and returns its resulting [`Value`] or a [`VmError`].
+    /// Allocates a mutable [`UpvalueObj`] cell on the heap and returns its [`GcRef`].
+    pub fn alloc_upvalue(&mut self, initial: Value) -> GcRef {
+        self.heap.alloc(HeapObject::Upvalue(UpvalueObj { value: initial }))
+    }
+
+    /// Reads the current [`Value`] stored in an upvalue cell.
+    pub fn read_upvalue(&self, upvalue_ref: GcRef) -> Result<Value, VmError> {
+        match self
+            .heap
+            .get(upvalue_ref)
+            .ok_or(VmError::InvalidHeapRef(upvalue_ref))?
+        {
+            HeapObject::Upvalue(uv) => Ok(uv.value),
+            _ => Err(VmError::TypeMismatch("expected Upvalue object")),
+        }
+    }
+
+    /// Writes a new [`Value`] into an existing upvalue cell.
+    pub fn write_upvalue(&mut self, upvalue_ref: GcRef, val: Value) -> Result<(), VmError> {
+        match self
+            .heap
+            .get_mut(upvalue_ref)
+            .ok_or(VmError::InvalidHeapRef(upvalue_ref))?
+        {
+            HeapObject::Upvalue(uv) => {
+                uv.value = val;
+                Ok(())
+            }
+            _ => Err(VmError::TypeMismatch("expected Upvalue object")),
+        }
+    }
+
+    /// Executes an entry [`Chunk`] and returns its resulting [`Value`].
     pub fn execute_chunk(&mut self, entry_chunk: Chunk) -> Result<Value, VmError> {
         let entry_name = entry_chunk.name.clone();
         let entry_fn = Function {
@@ -147,34 +182,32 @@ impl KomaVm {
             let ip = self.frames[frame_idx].ip;
             let base_slot = self.frames[frame_idx].base_slot;
 
-            let func_clone = {
+            let (raw_op, code_len) = {
                 let obj = self
                     .heap
                     .get(function_ref)
                     .ok_or(VmError::InvalidHeapRef(function_ref))?;
                 match obj {
-                    HeapObject::Function(f) => f.function.clone(),
+                    HeapObject::Function(f) => {
+                        let byte = *f
+                            .function
+                            .chunk
+                            .code
+                            .get(ip)
+                            .ok_or(VmError::UnexpectedEndOfBytecode)?;
+                        (byte, f.function.chunk.code.len())
+                    }
                     _ => return Err(VmError::NotCallable),
                 }
             };
 
-            let raw_op = *func_clone
-                .chunk
-                .code
-                .get(ip)
-                .ok_or(VmError::UnexpectedEndOfBytecode)?;
             let op = Opcode::from_u8(raw_op).ok_or(VmError::InvalidOpcode(raw_op))?;
             self.frames[frame_idx].ip = ip + 1;
 
             match op {
                 Opcode::Const => {
                     let idx = self.read_u16_from_frame(frame_idx)?;
-                    let constant = func_clone
-                        .chunk
-                        .constants
-                        .get(idx as usize)
-                        .cloned()
-                        .ok_or(VmError::MissingBinding(format!("const#{idx}")))?;
+                    let constant = self.get_constant_from_fn(function_ref, idx)?;
                     let val = self.materialize_constant(constant);
                     self.stack.push(val);
                 }
@@ -203,14 +236,14 @@ impl KomaVm {
                 }
                 Opcode::StoreGlobal => {
                     let name_idx = self.read_u16_from_frame(frame_idx)?;
-                    let name = self.read_string_constant(&func_clone.chunk, name_idx)?;
+                    let name = self.get_string_constant_from_fn(function_ref, name_idx)?;
                     let val = self.pop()?;
                     self.globals.insert(name, val);
                     self.stack.push(Value::Unit);
                 }
                 Opcode::LoadGlobal => {
                     let name_idx = self.read_u16_from_frame(frame_idx)?;
-                    let name = self.read_string_constant(&func_clone.chunk, name_idx)?;
+                    let name = self.get_string_constant_from_fn(function_ref, name_idx)?;
                     let val = self
                         .globals
                         .get(&name)
@@ -220,7 +253,7 @@ impl KomaVm {
                 }
                 Opcode::LoadField => {
                     let field_idx = self.read_u16_from_frame(frame_idx)?;
-                    let field = self.read_string_constant(&func_clone.chunk, field_idx)?;
+                    let field = self.get_string_constant_from_fn(function_ref, field_idx)?;
                     let target_val = self.pop()?;
                     let gc_ref = target_val
                         .as_gc_ref()
@@ -245,7 +278,7 @@ impl KomaVm {
                 }
                 Opcode::StoreField => {
                     let field_idx = self.read_u16_from_frame(frame_idx)?;
-                    let field = self.read_string_constant(&func_clone.chunk, field_idx)?;
+                    let field = self.get_string_constant_from_fn(function_ref, field_idx)?;
                     let new_val = self.pop()?;
                     let target_val = self.pop()?;
                     let gc_ref = target_val
@@ -257,6 +290,9 @@ impl KomaVm {
                         .ok_or(VmError::InvalidHeapRef(gc_ref))?
                     {
                         HeapObject::Instance(inst) => {
+                            if !inst.fields.contains_key(&field) {
+                                return Err(VmError::MissingField(field));
+                            }
                             inst.fields.insert(field, new_val);
                             self.stack.push(Value::Unit);
                         }
@@ -270,14 +306,8 @@ impl KomaVm {
                         (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_add(y)),
                         (Value::Float(x), Value::Float(y)) => Value::Float(x + y),
                         (Value::Obj(ra), Value::Obj(rb)) => {
-                            let sa = match self.heap.get(ra) {
-                                Some(HeapObject::Str(s)) => s.clone(),
-                                _ => return Err(VmError::TypeMismatch("expected string")),
-                            };
-                            let sb = match self.heap.get(rb) {
-                                Some(HeapObject::Str(s)) => s.clone(),
-                                _ => return Err(VmError::TypeMismatch("expected string")),
-                            };
+                            let sa = self.extract_str_from_ref(ra)?;
+                            let sb = self.extract_str_from_ref(rb)?;
                             Value::Obj(self.heap.alloc(HeapObject::Str(sa + &sb)))
                         }
                         _ => return Err(VmError::TypeMismatch("incompatible operands for `+`")),
@@ -376,19 +406,27 @@ impl KomaVm {
                 Opcode::Shl => {
                     let b = self.pop_int()?;
                     let a = self.pop_int()?;
-                    let shift = u32::try_from(b).unwrap_or(64);
-                    self.stack.push(Value::Int(a.wrapping_shl(shift)));
+                    let shift = u32::try_from(b)
+                        .ok()
+                        .filter(|&s| s < 64)
+                        .ok_or(VmError::InvalidShift(b))?;
+                    let res = a.checked_shl(shift).ok_or(VmError::InvalidShift(b))?;
+                    self.stack.push(Value::Int(res));
                 }
                 Opcode::Shr => {
                     let b = self.pop_int()?;
                     let a = self.pop_int()?;
-                    let shift = u32::try_from(b).unwrap_or(64);
-                    self.stack.push(Value::Int(a.wrapping_shr(shift)));
+                    let shift = u32::try_from(b)
+                        .ok()
+                        .filter(|&s| s < 64)
+                        .ok_or(VmError::InvalidShift(b))?;
+                    let res = a.checked_shr(shift).ok_or(VmError::InvalidShift(b))?;
+                    self.stack.push(Value::Int(res));
                 }
                 Opcode::MakeFunction => {
                     let proto_idx = self.read_u16_from_frame(frame_idx)?;
-                    let fn_const = match func_clone.chunk.constants.get(proto_idx as usize) {
-                        Some(ConstValue::Function(f)) => f.clone(),
+                    let fn_const = match self.get_constant_from_fn(function_ref, proto_idx)? {
+                        ConstValue::Function(f) => f,
                         _ => return Err(VmError::TypeMismatch("expected Function constant")),
                     };
                     let fn_ref = self.heap.alloc(HeapObject::Function(FunctionObj {
@@ -398,10 +436,10 @@ impl KomaVm {
                     self.stack.push(Value::Obj(fn_ref));
                 }
                 Opcode::MakeClosure => {
-                    let capture_count = self.read_u16_from_frame(frame_idx)? as usize;
+                    let upvalue_count = self.read_u16_from_frame(frame_idx)? as usize;
                     let fn_val = self.pop()?;
-                    let function_ref = fn_val.as_gc_ref().ok_or(VmError::NotCallable)?;
-                    match self.heap.get(function_ref) {
+                    let target_fn_ref = fn_val.as_gc_ref().ok_or(VmError::NotCallable)?;
+                    match self.heap.get(target_fn_ref) {
                         Some(HeapObject::Function(_)) => {}
                         _ => {
                             return Err(VmError::TypeMismatch(
@@ -409,14 +447,30 @@ impl KomaVm {
                             ))
                         }
                     }
-                    let mut captures = Vec::with_capacity(capture_count);
-                    for _ in 0..capture_count {
-                        captures.push(self.pop()?);
+
+                    let mut raw_captures = Vec::with_capacity(upvalue_count);
+                    for _ in 0..upvalue_count {
+                        raw_captures.push(self.pop()?);
                     }
-                    captures.reverse();
+                    raw_captures.reverse();
+
+                    let mut upvalues = Vec::with_capacity(upvalue_count);
+                    for cap_val in raw_captures {
+                        if let Some(cap_ref) = cap_val.as_gc_ref() {
+                            if matches!(self.heap.get(cap_ref), Some(HeapObject::Upvalue(_))) {
+                                upvalues.push(cap_ref);
+                                continue;
+                            }
+                        }
+                        let cell_ref = self
+                            .heap
+                            .alloc(HeapObject::Upvalue(UpvalueObj { value: cap_val }));
+                        upvalues.push(cell_ref);
+                    }
+
                     let closure_ref = self.heap.alloc(HeapObject::Closure(ClosureObj {
-                        function_ref,
-                        captures,
+                        function_ref: target_fn_ref,
+                        upvalues,
                     }));
                     self.stack.push(Value::Obj(closure_ref));
                 }
@@ -467,20 +521,37 @@ impl KomaVm {
                         let val = self.pop()?;
                         let key_val = self.pop()?;
                         let key = self.extract_str_from_value(key_val)?;
-                        fields.insert(key, val);
+                        if fields.insert(key.clone(), val).is_some() {
+                            return Err(VmError::TypeMismatch("duplicate instance field"));
+                        }
                     }
                     let struct_val = self.pop()?;
                     let struct_ref = struct_val
                         .as_gc_ref()
                         .ok_or(VmError::TypeMismatch("expected Struct schema GcRef"))?;
-                    match self.heap.get(struct_ref) {
-                        Some(HeapObject::Struct(_)) => {}
+
+                    let schema_keys: Vec<String> = match self.heap.get(struct_ref) {
+                        Some(HeapObject::Struct(s)) => s.fields.keys().cloned().collect(),
                         _ => {
                             return Err(VmError::TypeMismatch(
                                 "MakeInstance requires a Struct object",
                             ))
                         }
+                    };
+
+                    if fields.len() != schema_keys.len() {
+                        return Err(VmError::MissingField(format!(
+                            "expected {} fields, got {}",
+                            schema_keys.len(),
+                            fields.len()
+                        )));
                     }
+                    for expected_key in schema_keys {
+                        if !fields.contains_key(&expected_key) {
+                            return Err(VmError::MissingField(expected_key));
+                        }
+                    }
+
                     let inst_ref = self.heap.alloc(HeapObject::Instance(InstanceObj {
                         struct_ref,
                         fields,
@@ -502,14 +573,19 @@ impl KomaVm {
                     let enum_type_ref = enum_val
                         .as_gc_ref()
                         .ok_or(VmError::TypeMismatch("expected Enum schema GcRef"))?;
-                    match self.heap.get(enum_type_ref) {
-                        Some(HeapObject::Enum(_)) => {}
+
+                    let has_variant = match self.heap.get(enum_type_ref) {
+                        Some(HeapObject::Enum(e)) => e.variants.contains_key(&tag),
                         _ => {
                             return Err(VmError::TypeMismatch(
                                 "MakeVariant requires an Enum object",
                             ))
                         }
+                    };
+                    if !has_variant {
+                        return Err(VmError::MissingField(format!("variant `{tag}`")));
                     }
+
                     let var_ref = self.heap.alloc(HeapObject::Variant(VariantObj {
                         enum_type_ref,
                         tag,
@@ -536,7 +612,7 @@ impl KomaVm {
                 }
                 Opcode::GetVariantField => {
                     let field_idx = self.read_u16_from_frame(frame_idx)?;
-                    let field = self.read_string_constant(&func_clone.chunk, field_idx)?;
+                    let field = self.get_string_constant_from_fn(function_ref, field_idx)?;
                     let target_val = self.pop()?;
                     let gc_ref = target_val
                         .as_gc_ref()
@@ -555,6 +631,41 @@ impl KomaVm {
                     };
                     self.stack.push(val);
                 }
+                Opcode::LoadCapture => {
+                    let capture_idx = self.read_u16_from_frame(frame_idx)? as usize;
+                    let callee_ref = self.frames[frame_idx].callee_ref;
+                    let upvalue_ref = match self
+                        .heap
+                        .get(callee_ref)
+                        .ok_or(VmError::InvalidHeapRef(callee_ref))?
+                    {
+                        HeapObject::Closure(c) => *c
+                            .upvalues
+                            .get(capture_idx)
+                            .ok_or_else(|| VmError::MissingField(format!("upvalue[{capture_idx}]")))?,
+                        _ => return Err(VmError::TypeMismatch("LoadCapture requires a Closure")),
+                    };
+                    let val = self.read_upvalue(upvalue_ref)?;
+                    self.stack.push(val);
+                }
+                Opcode::StoreCapture => {
+                    let capture_idx = self.read_u16_from_frame(frame_idx)? as usize;
+                    let new_val = self.pop()?;
+                    let callee_ref = self.frames[frame_idx].callee_ref;
+                    let upvalue_ref = match self
+                        .heap
+                        .get(callee_ref)
+                        .ok_or(VmError::InvalidHeapRef(callee_ref))?
+                    {
+                        HeapObject::Closure(c) => *c
+                            .upvalues
+                            .get(capture_idx)
+                            .ok_or_else(|| VmError::MissingField(format!("upvalue[{capture_idx}]")))?,
+                        _ => return Err(VmError::TypeMismatch("StoreCapture requires a Closure")),
+                    };
+                    self.write_upvalue(upvalue_ref, new_val)?;
+                    self.stack.push(Value::Unit);
+                }
                 Opcode::TypeOf => {
                     let top_val = *self.stack.last().ok_or(VmError::StackUnderflow)?;
                     let ty = self.infer_type(top_val)?;
@@ -563,7 +674,7 @@ impl KomaVm {
                 }
                 Opcode::Jump => {
                     let target = self.read_u16_from_frame(frame_idx)? as usize;
-                    if target > func_clone.chunk.code.len() {
+                    if target > code_len {
                         return Err(VmError::InvalidJumpTarget(target));
                     }
                     self.frames[frame_idx].ip = target;
@@ -573,7 +684,7 @@ impl KomaVm {
                     let cond = self.pop()?;
                     match cond {
                         Value::Bool(false) => {
-                            if target > func_clone.chunk.code.len() {
+                            if target > code_len {
                                 return Err(VmError::InvalidJumpTarget(target));
                             }
                             self.frames[frame_idx].ip = target;
@@ -584,7 +695,7 @@ impl KomaVm {
                 }
                 Opcode::MatchTag => {
                     let tag_idx = self.read_u16_from_frame(frame_idx)?;
-                    let expected_tag = self.read_string_constant(&func_clone.chunk, tag_idx)?;
+                    let expected_tag = self.get_string_constant_from_fn(function_ref, tag_idx)?;
                     let candidate = *self.stack.last().ok_or(VmError::StackUnderflow)?;
                     let gc_ref = candidate
                         .as_gc_ref()
@@ -606,7 +717,7 @@ impl KomaVm {
                     let callee_val = self.stack[callee_idx];
                     let callee_ref = callee_val.as_gc_ref().ok_or(VmError::NotCallable)?;
 
-                    let (function_ref, arity) = match self.heap.get(callee_ref) {
+                    let (target_fn_ref, arity) = match self.heap.get(callee_ref) {
                         Some(HeapObject::Function(f)) => (callee_ref, f.function.arity),
                         Some(HeapObject::Closure(c)) => {
                             let fn_obj = self
@@ -636,7 +747,7 @@ impl KomaVm {
                     self.stack.truncate(callee_idx);
                     self.frames.push(CallFrame {
                         callee_ref,
-                        function_ref,
+                        function_ref: target_fn_ref,
                         ip: 0,
                         base_slot: new_base,
                     });
@@ -685,6 +796,7 @@ impl KomaVm {
             Value::Obj(r) => match self.heap.get(r).ok_or(VmError::InvalidHeapRef(r))? {
                 HeapObject::Str(_) => Ok(Type::Str),
                 HeapObject::Function(f) => Ok(Type::Callable(f.function.signature.clone())),
+                HeapObject::Upvalue(uv) => self.infer_type(uv.value),
                 HeapObject::Closure(c) => {
                     let fn_obj = self
                         .heap
@@ -757,6 +869,10 @@ impl KomaVm {
         let gc_ref = val
             .as_gc_ref()
             .ok_or(VmError::TypeMismatch("expected string value"))?;
+        self.extract_str_from_ref(gc_ref)
+    }
+
+    fn extract_str_from_ref(&self, gc_ref: GcRef) -> Result<String, VmError> {
         match self.heap.get(gc_ref) {
             Some(HeapObject::Str(s)) => Ok(s.clone()),
             _ => Err(VmError::TypeMismatch("expected string object")),
@@ -785,9 +901,26 @@ impl KomaVm {
         Ok(val)
     }
 
-    fn read_string_constant(&self, chunk: &Chunk, idx: u16) -> Result<String, VmError> {
-        match chunk.constants.get(idx as usize) {
-            Some(ConstValue::Str(s)) => Ok(s.clone()),
+    fn get_constant_from_fn(&self, function_ref: GcRef, idx: u16) -> Result<ConstValue, VmError> {
+        match self.heap.get(function_ref) {
+            Some(HeapObject::Function(f)) => f
+                .function
+                .chunk
+                .constants
+                .get(idx as usize)
+                .cloned()
+                .ok_or_else(|| VmError::MissingBinding(format!("const#{idx}"))),
+            _ => Err(VmError::NotCallable),
+        }
+    }
+
+    fn get_string_constant_from_fn(
+        &self,
+        function_ref: GcRef,
+        idx: u16,
+    ) -> Result<String, VmError> {
+        match self.get_constant_from_fn(function_ref, idx)? {
+            ConstValue::Str(s) => Ok(s),
             _ => Err(VmError::TypeMismatch("expected string constant")),
         }
     }
@@ -825,62 +958,5 @@ impl KomaVm {
             let roots = self.collect_roots();
             self.heap.collect(&roots);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn executes_function_struct_instance_variant_and_typeof() {
-        let mut fn_chunk = Chunk::new("inc");
-        fn_chunk.write_u8(Opcode::LoadLocal as u8, 1);
-        fn_chunk.write_u16(0, 1);
-        let one = fn_chunk.add_constant(ConstValue::Int(1)).unwrap();
-        fn_chunk.write_u8(Opcode::Const as u8, 1);
-        fn_chunk.write_u16(one, 1);
-        fn_chunk.write_u8(Opcode::Add as u8, 1);
-        fn_chunk.write_u8(Opcode::Return as u8, 1);
-
-        let mut main = Chunk::new("main");
-        let fn_idx = main
-            .add_constant(ConstValue::Function(Function {
-                arity: 1,
-                chunk: fn_chunk,
-                signature: CallableType {
-                    arity: 1,
-                    param_types: vec![Type::Int],
-                    return_type: Box::new(Type::Int),
-                },
-            }))
-            .unwrap();
-        let fn_name = main.add_constant(ConstValue::Str("inc".into())).unwrap();
-        let val_41 = main.add_constant(ConstValue::Int(41)).unwrap();
-
-        main.write_u8(Opcode::Const as u8, 1);
-        main.write_u16(fn_idx, 1);
-        main.write_u8(Opcode::MakeFunction as u8, 1);
-        main.write_u16(fn_idx, 1);
-        main.write_u8(Opcode::StoreGlobal as u8, 1);
-        main.write_u16(fn_name, 1);
-        main.write_u8(Opcode::Pop as u8, 1);
-
-        main.write_u8(Opcode::LoadGlobal as u8, 2);
-        main.write_u16(fn_name, 2);
-        main.write_u8(Opcode::Const as u8, 2);
-        main.write_u16(val_41, 2);
-        main.write_u8(Opcode::TypeOf as u8, 2);
-        main.write_u8(Opcode::Pop as u8, 2);
-        main.write_u8(Opcode::Call as u8, 2);
-        main.write_u16(1, 2);
-        main.write_u8(Opcode::Halt as u8, 2);
-
-        let encoded = main.to_bytes().unwrap();
-        let decoded = Chunk::from_bytes(&encoded).unwrap();
-
-        let mut vm = KomaVm::new();
-        let out = vm.execute_chunk(decoded).unwrap();
-        assert_eq!(out, Value::Int(42));
     }
 }

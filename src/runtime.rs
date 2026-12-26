@@ -31,7 +31,7 @@ pub struct Function {
     pub arity: usize,
     /// Bytecode instructions and constants for this function.
     pub chunk: Chunk,
-    /// Static/runtime callable type signature.
+    /// Callable type signature.
     pub signature: CallableType,
 }
 
@@ -119,13 +119,20 @@ pub struct FunctionObj {
     pub function: Function,
 }
 
-/// Closure value wrapping a `GcRef` (to a [`FunctionObj`]) and captured values.
+/// Heap-allocated mutable cell shared by one or more closures capturing a variable.
+#[derive(Debug, Clone)]
+pub struct UpvalueObj {
+    /// Current bound [`Value`] held by this upvalue cell.
+    pub value: Value,
+}
+
+/// Closure value wrapping a [`FunctionObj`] `GcRef` and shared mutable [`UpvalueObj`] `GcRef`s.
 #[derive(Debug, Clone)]
 pub struct ClosureObj {
     /// Reference to the underlying [`FunctionObj`] on the heap.
     pub function_ref: GcRef,
-    /// Captured values bound when the closure was created.
-    pub captures: Vec<Value>,
+    /// References to heap-allocated [`UpvalueObj`] cells.
+    pub upvalues: Vec<GcRef>,
 }
 
 /// Struct type/schema object created by `Opcode::MakeStruct`.
@@ -133,7 +140,7 @@ pub struct ClosureObj {
 pub struct StructObj {
     /// Struct type name.
     pub name: String,
-    /// Mapping from field name to a heap [`GcRef`] describing or holding field metadata.
+    /// Mapping from field name to a heap [`GcRef`].
     pub fields: BTreeMap<String, GcRef>,
 }
 
@@ -182,7 +189,9 @@ pub enum HeapObject {
     Str(String),
     /// Standalone function object.
     Function(FunctionObj),
-    /// Closure object referencing a function and captured values.
+    /// Shared mutable upvalue cell.
+    Upvalue(UpvalueObj),
+    /// Closure object referencing a function and upvalue cells.
     Closure(ClosureObj),
     /// Struct schema object.
     Struct(StructObj),
@@ -203,12 +212,15 @@ impl HeapObject {
     pub fn trace(&self, roots: &mut Vec<GcRef>) {
         match self {
             HeapObject::Str(_) | HeapObject::Function(_) | HeapObject::Type(_) => {}
+            HeapObject::Upvalue(uv) => {
+                if let Some(r) = uv.value.as_gc_ref() {
+                    roots.push(r);
+                }
+            }
             HeapObject::Closure(c) => {
                 roots.push(c.function_ref);
-                for v in &c.captures {
-                    if let Some(r) = v.as_gc_ref() {
-                        roots.push(r);
-                    }
+                for &uv_ref in &c.upvalues {
+                    roots.push(uv_ref);
                 }
             }
             HeapObject::Struct(s) => {

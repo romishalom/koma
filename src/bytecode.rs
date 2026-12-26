@@ -1,4 +1,5 @@
 //! Bytecode related items for the Koma virtual machine
+
 use std::collections::BTreeMap;
 
 use crate::runtime::{CallableType, ConstValue, EnumType, Function, StructType, Type};
@@ -73,6 +74,10 @@ pub enum Opcode {
     GetVariantField = 0x37,
     /// Inspect the top stack value and push its `Type` value onto the stack.
     TypeOf = 0x38,
+    /// Read the value stored in upvalue cell `idx` of the active closure: `LoadCapture(u16)`.
+    LoadCapture = 0x39,
+    /// Update (`:=`) the value stored in upvalue cell `idx` of the active closure: `StoreCapture(u16)`.
+    StoreCapture = 0x3A,
 
     /// Unconditional jump to bytecode offset: `Jump(u16)`.
     Jump = 0x40,
@@ -125,6 +130,8 @@ impl Opcode {
             0x36 => Some(Self::MakeModule),
             0x37 => Some(Self::GetVariantField),
             0x38 => Some(Self::TypeOf),
+            0x39 => Some(Self::LoadCapture),
+            0x3A => Some(Self::StoreCapture),
             0x40 => Some(Self::Jump),
             0x41 => Some(Self::JumpIfFalse),
             0x42 => Some(Self::MatchTag),
@@ -136,26 +143,26 @@ impl Opcode {
     }
 }
 
-/// Magic header identifying Koma bytecode files (`KMBC`).
-const MAGIC: &[u8; 4] = b"KMBC";
-/// Binary bytecode format version.
-const VERSION: u16 = 1;
+/// Magic header identifying Koma `.kbc` bytecode files (`KOMA`).
+pub const MAGIC: &[u8; 4] = b"KOMA";
+/// Binary `.kbc` format version.
+pub const VERSION: u16 = 1;
 
-/// A compiled sequence of bytecode instructions, constants, and source line mappings.
+/// Compiled bytecode sequence, constant pool, and source line table.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Chunk {
-    /// Name of this chunk (e.g., module or function name).
+    /// Name of this chunk (module or function name).
     pub name: String,
-    /// Raw bytecode stream.
+    /// Raw instruction bytes and operands.
     pub code: Vec<u8>,
-    /// Constant pool referenced by `Opcode::Const` and other operands.
+    /// Constant pool entries.
     pub constants: Vec<ConstValue>,
-    /// Source line number corresponding to each byte in `code`.
+    /// Source line number for each byte in `code`.
     pub lines: Vec<usize>,
 }
 
 impl Chunk {
-    /// Creates an empty [`Chunk`] with the given name.
+    /// Creates an empty [`Chunk`] with `name`.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -165,20 +172,20 @@ impl Chunk {
         }
     }
 
-    /// Appends a single byte and its associated source line number.
+    /// Writes a single byte and line number to the chunk.
     pub fn write_u8(&mut self, byte: u8, line: usize) {
         self.code.push(byte);
         self.lines.push(line);
     }
 
-    /// Appends a big-endian `u16` operand across two bytecode slots.
+    /// Writes a big-endian `u16` operand across two bytes.
     pub fn write_u16(&mut self, value: u16, line: usize) {
         let bytes = value.to_be_bytes();
         self.write_u8(bytes[0], line);
         self.write_u8(bytes[1], line);
     }
 
-    /// Appends a constant to the chunk's pool and returns its `u16` index.
+    /// Appends a [`ConstValue`] and returns its `u16` constant pool index.
     pub fn add_constant(&mut self, value: ConstValue) -> Result<u16, String> {
         let idx = u16::try_from(self.constants.len())
             .map_err(|_| "constant pool overflow (exceeds u16::MAX)".to_string())?;
@@ -186,16 +193,16 @@ impl Chunk {
         Ok(idx)
     }
 
-    /// Reads a big-endian `u16` at `offset` without mutating state.
+    /// Reads a big-endian `u16` at `offset` if two bytes remain.
     pub fn read_u16(&self, offset: usize) -> Option<u16> {
         let b0 = *self.code.get(offset)?;
         let b1 = *self.code.get(offset + 1)?;
         Some(u16::from_be_bytes([b0, b1]))
     }
 
-    /// Serializes this chunk into the binary `KMBC` format.
+    /// Encodes the chunk into `.kbc` binary bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(64 + self.code.len());
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&VERSION.to_be_bytes());
         write_str(&mut out, &self.name)?;
@@ -223,16 +230,16 @@ impl Chunk {
         Ok(out)
     }
 
-    /// Deserializes a [`Chunk`] from `KMBC` binary bytes.
+    /// Decodes a [`Chunk`] from `.kbc` binary bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let mut cursor = 0usize;
         if bytes.len() < 6 || &bytes[0..4] != MAGIC {
-            return Err("invalid Koma bytecode magic header".to_string());
+            return Err("invalid Koma bytecode magic header (expected KOMA)".to_string());
         }
         cursor += 4;
         let ver = read_u16_be(bytes, &mut cursor)?;
         if ver != VERSION {
-            return Err(format!("unsupported bytecode version {ver}"));
+            return Err(format!("unsupported .kbc bytecode version {ver}"));
         }
 
         let name = read_str(bytes, &mut cursor)?;

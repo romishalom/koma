@@ -1,4 +1,4 @@
-//! Executable entry point for the `koma-vm` binary.
+//! Executable entry point for the `koma` CLI.
 
 use koma::cli::run_cli;
 
