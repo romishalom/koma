@@ -1,0 +1,80 @@
+.chunk "math"
+
+; Constant pool indices:
+;   0: "PI"
+;   1: Float 3.14
+;   2: "E"
+;   3: Float 2.71
+;   4: "square"
+;   5: Function square(Float) -> Float
+;   6: "Sign"
+;   7: "Positive"
+;   8: "Zero"
+;   9: "Negative"
+;  10: "tag_ref"
+;  11: "Vec2"
+;  12: "x"
+;  13: "y"
+;  14: "field_ref"
+.const Str "PI"
+.const Float 3.14
+.const Str "E"
+.const Float 2.71
+.const Str "square"
+.fn 1 "square" params: Float -> Float
+  LoadLocal 0
+  LoadLocal 0
+  Mul
+  Return
+.endfn
+.const Str "Sign"
+.const Str "Positive"
+.const Str "Zero"
+.const Str "Negative"
+.const Str "tag_ref"
+.const Str "Vec2"
+.const Str "x"
+.const Str "y"
+.const Str "field_ref"
+
+; Export PI := 3.14
+Const 1
+StoreGlobal 0
+Pop
+
+; Export E := 2.71
+Const 3
+StoreGlobal 2
+Pop
+
+; Export `square(Float) -> Float` function
+Const 5
+MakeFunction 5
+StoreGlobal 4
+Pop
+
+; Export Sign enum with Positive, Zero, Negative (`Sign := enum { Positive, Zero, Negative }`)
+; MakeEnum 3 pops (variant_ref, variant_name) three times, then enum_name.
+Const 10
+Const 7
+Const 10
+Const 8
+Const 10
+Const 9
+Const 6
+MakeEnum 3
+StoreGlobal 6
+Pop
+
+; Export Vec2 struct schema with fields x and y
+; MakeStruct 2 pops (field_ref, field_name) twice, then struct_name.
+Const 14
+Const 12
+Const 14
+Const 13
+Const 11
+MakeStruct 2
+StoreGlobal 11
+Pop
+
+Halt

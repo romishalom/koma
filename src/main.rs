@@ -4,7 +4,7 @@ use koma::cli::run_cli;
 
 fn main() {
     if let Err(err) = run_cli(std::env::args().skip(1)) {
-        eprintln!("koma-vm error: {err}");
+        eprintln!("koma error: {err}");
         std::process::exit(1);
     }
 }

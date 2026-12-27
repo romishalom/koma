@@ -1,22 +1,33 @@
-//! Provides utilities for disassembling and assembling Koma bytecode chunks into and from human-readable `.kasm` text.
-//! The disassembler converts a [`Chunk`] into a human-readable `.kasm` text format, while the assembler converts `.kasm` text back into a [`Chunk`].
+//! Debugging utilities for Koma bytecode chunks.
+//! Disassembler emitting human-readable `.kasm` assembly for Koma [`Chunk`]s.
+//! Assembler parsing human-readable `.kasm` text back into a Koma [`Chunk`].
 //!
-//! # Supported `.kasm` Syntax
+//! Supported syntax:
 //! - `.chunk "name"` to name the resulting chunk.
-//! - `.const Int 42`, `.const Float 3.14`, `.const Bool true`, `.const Str "hi"`, `.const Unit`
-//!   to populate the constant pool in order.
+//! - `.const Int <i64>`, `.const Float <f64>`, `.const Bool <true|false>`,
+//!   `.const Str "<text>"`, `.const Unit`, `.const Type <TypeExpr>`, and
+//!   `.const Function <arity> "<name>" [params: Type,...] -> <ReturnType> ... .endfn`.
+//! - Inline `.fn <arity> "<name>" [params: Type,...] -> <ReturnType> ... .endfn` blocks
+//!   that append a `ConstValue::Function` entry to the current chunk's constant pool.
 //! - Disassembler lines such as `0000  ; line 1  Const 0` or `0003  ; line 1  Add`.
-//! - Hand-written instruction lines such as `Const 0` or `Add` (with optional trailing `;` comments).
+//! - Hand-written instruction lines such as `Const 0` or `Add` (with optional `;` comments).
 //! - Raw byte directives such as `.byte 0xFF`.
+
+use std::collections::BTreeMap;
 
 use crate::bytecode::Chunk;
 use crate::bytecode::Opcode;
-use crate::runtime::ConstValue;
+use crate::runtime::{CallableType, ConstValue, EnumType, Function, StructType, Type};
 
-/// Formats a [`Chunk`] into `.kasm` assembly text.
+/// Formats a [`Chunk`] into `.kasm` assembly text including its constant pool and instructions.
 pub fn disassemble_chunk(chunk: &Chunk) -> String {
     let mut out = String::new();
-    out.push_str(&format!(".chunk \"{}\"\n", chunk.name));
+    out.push_str(&format!(".chunk \"{}\"\n", escape_str(&chunk.name)));
+
+    for (idx, constant) in chunk.constants.iter().enumerate() {
+        out.push_str(&format!("; const[{idx}]\n"));
+        out.push_str(&format_const_directive(constant));
+    }
 
     let mut offset = 0usize;
     while offset < chunk.code.len() {
@@ -91,16 +102,133 @@ pub fn disassemble_chunk(chunk: &Chunk) -> String {
     out
 }
 
+fn format_const_directive(constant: &ConstValue) -> String {
+    match constant {
+        ConstValue::Int(i) => format!(".const Int {i}\n"),
+        ConstValue::Float(f) => format!(".const Float {f}\n"),
+        ConstValue::Bool(b) => format!(".const Bool {b}\n"),
+        ConstValue::Str(s) => format!(".const Str \"{}\"\n", escape_str(s)),
+        ConstValue::Unit => ".const Unit\n".to_string(),
+        ConstValue::Type(ty) => format!(".const Type {}\n", format_type(ty)),
+        ConstValue::Function(func) => {
+            let params = func
+                .signature
+                .param_types
+                .iter()
+                .map(format_type)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ret = format_type(&func.signature.return_type);
+            let mut s = format!(
+                ".fn {} \"{}\" params: {} -> {}\n",
+                func.arity,
+                escape_str(&func.chunk.name),
+                params,
+                ret
+            );
+            s.push_str(&disassemble_chunk(&func.chunk));
+            s.push_str(".endfn\n");
+            s
+        }
+    }
+}
+
+fn format_type(ty: &Type) -> String {
+    match ty {
+        Type::Int => "Int".to_string(),
+        Type::Float => "Float".to_string(),
+        Type::Bool => "Bool".to_string(),
+        Type::Str => "Str".to_string(),
+        Type::Unit => "Unit".to_string(),
+        Type::Module => "Module".to_string(),
+        Type::Type => "Type".to_string(),
+        Type::Struct(st) => format!("Struct {}", format_struct_type(st)),
+        Type::Enum(et) => format!("Enum {}", format_enum_type(et)),
+        Type::Callable(sig) => {
+            let params = sig
+                .param_types
+                .iter()
+                .map(format_type)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ret = format_type(&sig.return_type);
+            format!("Callable({}; [{}]) -> {}", sig.arity, params, ret)
+        }
+    }
+}
+
+fn format_struct_type(st: &StructType) -> String {
+    let fields = st
+        .fields
+        .iter()
+        .map(|(k, v)| format!("{k}: {}", format_type(v)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{{ {fields} }}")
+}
+
+fn format_enum_type(et: &EnumType) -> String {
+    let variants = et
+        .variants
+        .iter()
+        .map(|(tag, st)| {
+            if st.fields.is_empty() {
+                tag.clone()
+            } else {
+                format!("{tag} {}", format_struct_type(st))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{{ {variants} }}")
+}
+
+fn escape_str(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
+}
+
 /// Assembles `.kasm` source text into a [`Chunk`].
 pub fn assemble_chunk(source: &str) -> Result<Chunk, String> {
-    let mut chunk = Chunk::new("unnamed");
-    let mut current_line = 1usize;
+    let lines: Vec<&str> = source.lines().collect();
+    let (chunk, next_idx) = assemble_chunk_from_lines(&lines, 0, None, "unnamed")?;
+    if next_idx < lines.len() {
+        return Err(format!(
+            "line {}: unexpected `.endfn` outside of a function block",
+            next_idx + 1
+        ));
+    }
+    Ok(chunk)
+}
 
-    for (idx, raw_line) in source.lines().enumerate() {
+fn assemble_chunk_from_lines(
+    lines: &[&str],
+    start_idx: usize,
+    stop_at_endfn: Option<usize>,
+    default_name: &str,
+) -> Result<(Chunk, usize), String> {
+    let mut chunk = Chunk::new(default_name);
+    let mut current_line = 1usize;
+    let mut idx = start_idx;
+
+    while idx < lines.len() {
         let line_no = idx + 1;
-        let trimmed = raw_line.trim();
+        let trimmed = lines[idx].trim();
+
+        if trimmed == ".endfn" {
+            if let Some(_) = stop_at_endfn {
+                return Ok((chunk, idx + 1));
+            }
+            return Err(format!(
+                "line {line_no}: unexpected `.endfn` without matching `.fn`"
+            ));
+        }
 
         if trimmed.is_empty() || trimmed.starts_with(';') {
+            idx += 1;
             continue;
         }
 
@@ -108,15 +236,38 @@ pub fn assemble_chunk(source: &str) -> Result<Chunk, String> {
             let name = parse_quoted_str(rest.trim())
                 .map_err(|e| format!("line {line_no}: invalid .chunk name: {e}"))?;
             chunk.name = name;
+            idx += 1;
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix(".fn") {
+            let (func, end_idx) = parse_fn_block(lines, idx + 1, rest.trim())
+                .map_err(|e| format!("line {line_no}: invalid .fn block: {e}"))?;
+            chunk
+                .add_constant(ConstValue::Function(func))
+                .map_err(|e| format!("line {line_no}: {e}"))?;
+            idx = end_idx;
             continue;
         }
 
         if let Some(rest) = trimmed.strip_prefix(".const") {
-            let constant = parse_const(rest.trim())
+            let spec = rest.trim();
+            if let Some(fn_sig) = spec.strip_prefix("Function") {
+                let (func, end_idx) = parse_fn_block(lines, idx + 1, fn_sig.trim())
+                    .map_err(|e| format!("line {line_no}: invalid .const Function: {e}"))?;
+                chunk
+                    .add_constant(ConstValue::Function(func))
+                    .map_err(|e| format!("line {line_no}: {e}"))?;
+                idx = end_idx;
+                continue;
+            }
+
+            let constant = parse_const(spec)
                 .map_err(|e| format!("line {line_no}: invalid .const directive: {e}"))?;
             chunk
                 .add_constant(constant)
                 .map_err(|e| format!("line {line_no}: {e}"))?;
+            idx += 1;
             continue;
         }
 
@@ -125,6 +276,7 @@ pub fn assemble_chunk(source: &str) -> Result<Chunk, String> {
 
         let instr = strip_trailing_comment(instr_part).trim();
         if instr.is_empty() {
+            idx += 1;
             continue;
         }
 
@@ -132,6 +284,7 @@ pub fn assemble_chunk(source: &str) -> Result<Chunk, String> {
             let byte = parse_u8(byte_str.trim())
                 .map_err(|e| format!("line {line_no}: invalid .byte value: {e}"))?;
             chunk.write_u8(byte, src_line);
+            idx += 1;
             continue;
         }
 
@@ -166,9 +319,283 @@ pub fn assemble_chunk(source: &str) -> Result<Chunk, String> {
             }
             chunk.write_u8(opcode as u8, src_line);
         }
+
+        idx += 1;
     }
 
-    Ok(chunk)
+    if stop_at_endfn.is_some() {
+        return Err("unterminated `.fn` block (missing `.endfn`)".to_string());
+    }
+
+    Ok((chunk, idx))
+}
+
+/// Parses `.fn <arity> "<name>" [params: Type,...] -> <ReturnType>` up to `.endfn`.
+fn parse_fn_block(
+    lines: &[&str],
+    body_start_idx: usize,
+    header: &str,
+) -> Result<(Function, usize), String> {
+    let mut parts = header.splitn(2, char::is_whitespace);
+    let arity_str = parts.next().filter(|s| !s.is_empty()).ok_or("missing arity")?;
+    let arity = arity_str
+        .parse::<usize>()
+        .map_err(|e| format!("invalid arity `{arity_str}`: {e}"))?;
+
+    let after_arity = parts.next().map(str::trim).unwrap_or("");
+    let (name, rest_sig) = if after_arity.starts_with('"') {
+        take_quoted_str(after_arity)?
+    } else {
+        ("anonymous".to_string(), after_arity)
+    };
+
+    let signature = parse_fn_signature(arity, rest_sig.trim())?;
+    let (mut body_chunk, next_idx) =
+        assemble_chunk_from_lines(lines, body_start_idx, Some(body_start_idx), &name)?;
+    body_chunk.name = name;
+
+    Ok((
+        Function {
+            arity,
+            chunk: body_chunk,
+            signature,
+        },
+        next_idx,
+    ))
+}
+
+fn parse_fn_signature(arity: usize, sig_str: &str) -> Result<CallableType, String> {
+    if sig_str.is_empty() {
+        return Ok(CallableType {
+            arity,
+            param_types: Vec::new(),
+            return_type: Box::new(Type::Unit),
+        });
+    }
+
+    let (params_part, ret_part) = if let Some((lhs, rhs)) = sig_str.split_once("->") {
+        (lhs.trim(), Some(rhs.trim()))
+    } else {
+        (sig_str, None)
+    };
+
+    let mut param_types = Vec::new();
+    if !params_part.is_empty() {
+        let params_clean = params_part
+            .strip_prefix("params:")
+            .map(str::trim)
+            .unwrap_or(params_part);
+        if !params_clean.is_empty() {
+            for raw_ty in split_top_level(params_clean, ',')? {
+                let t = raw_ty.trim();
+                if !t.is_empty() {
+                    param_types.push(parse_type(t)?);
+                }
+            }
+        }
+    }
+
+    let return_type = match ret_part {
+        Some(r) if !r.is_empty() => Box::new(parse_type(r)?),
+        _ => Box::new(Type::Unit),
+    };
+
+    Ok(CallableType {
+        arity,
+        param_types,
+        return_type,
+    })
+}
+
+/// Parses a [`Type`] expression:
+/// - Primitives / built-ins: `Int`, `Float`, `Bool`, `Str`, `Unit`, `Module`, `Type`
+/// - `Struct { field: Type, ... }`
+/// - `Enum { Variant { field: Type, ... }, ... }`
+/// - `Callable(arity; [ParamTypes...]) -> ReturnType`
+pub fn parse_type(input: &str) -> Result<Type, String> {
+    let s = input.trim();
+    match s {
+        "Int" => return Ok(Type::Int),
+        "Float" => return Ok(Type::Float),
+        "Bool" => return Ok(Type::Bool),
+        "Str" => return Ok(Type::Str),
+        "Unit" => return Ok(Type::Unit),
+        "Module" => return Ok(Type::Module),
+        "Type" => return Ok(Type::Type),
+        _ => {}
+    }
+
+    if let Some(rest) = s.strip_prefix("Struct") {
+        let inner = extract_braced_body(rest.trim())?;
+        let mut fields = BTreeMap::new();
+        if !inner.trim().is_empty() {
+            for entry in split_top_level(inner, ',')? {
+                let (k, v) = entry
+                    .split_once(':')
+                    .ok_or_else(|| format!("invalid struct field `{entry}` (expected `name: Type`)"))?;
+                fields.insert(k.trim().to_string(), parse_type(v.trim())?);
+            }
+        }
+        return Ok(Type::Struct(StructType { fields }));
+    }
+
+    if let Some(rest) = s.strip_prefix("Enum") {
+        let inner = extract_braced_body(rest.trim())?;
+        let mut variants = BTreeMap::new();
+        if !inner.trim().is_empty() {
+            for entry in split_top_level(inner, ',')? {
+                let e = entry.trim();
+                if let Some((tag_part, brace_part)) = e.split_once('{') {
+                    let tag = tag_part.trim().to_string();
+                    let payload_inner = brace_part
+                        .strip_suffix('}')
+                        .ok_or_else(|| format!("unclosed payload braces in variant `{e}`"))?;
+                    let mut fields = BTreeMap::new();
+                    if !payload_inner.trim().is_empty() {
+                        for f in split_top_level(payload_inner, ',')? {
+                            let (fk, ft) = f.split_once(':').ok_or_else(|| {
+                                format!("invalid variant field `{f}` (expected `name: Type`)")
+                            })?;
+                            fields.insert(fk.trim().to_string(), parse_type(ft.trim())?);
+                        }
+                    }
+                    variants.insert(tag, StructType { fields });
+                } else {
+                    variants.insert(
+                        e.to_string(),
+                        StructType {
+                            fields: BTreeMap::new(),
+                        },
+                    );
+                }
+            }
+        }
+        return Ok(Type::Enum(EnumType { variants }));
+    }
+
+    if let Some(rest) = s.strip_prefix("Callable") {
+        let rest = rest.trim();
+        let inner = rest
+            .strip_prefix('(')
+            .ok_or_else(|| format!("invalid Callable type `{s}`"))?;
+        let close_idx = find_matching_delim(inner, '(', ')')?;
+        let inside = &inner[..close_idx];
+        let after_paren = inner[close_idx + 1..].trim();
+
+        let (arity_str, params_str) = inside
+            .split_once(';')
+            .ok_or_else(|| format!("Callable requires `arity; [params]` inside `(...)`, got `{inside}`"))?;
+        let arity = arity_str
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| format!("invalid Callable arity `{arity_str}`: {e}"))?;
+
+        let params_trimmed = params_str.trim();
+        let params_bracket_inner = params_trimmed
+            .strip_prefix('[')
+            .and_then(|p| p.strip_suffix(']'))
+            .ok_or_else(|| format!("Callable params must be in `[...]`, got `{params_trimmed}`"))?;
+
+        let mut param_types = Vec::new();
+        if !params_bracket_inner.trim().is_empty() {
+            for pt in split_top_level(params_bracket_inner, ',')? {
+                param_types.push(parse_type(pt.trim())?);
+            }
+        }
+
+        let ret_str = after_paren
+            .strip_prefix("->")
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .ok_or_else(|| format!("Callable requires `-> ReturnType`, got `{s}`"))?;
+
+        return Ok(Type::Callable(CallableType {
+            arity,
+            param_types,
+            return_type: Box::new(parse_type(ret_str)?),
+        }));
+    }
+
+    Err(format!("unknown type expression `{s}`"))
+}
+
+fn extract_braced_body(s: &str) -> Result<&str, String> {
+    let inner = s
+        .strip_prefix('{')
+        .ok_or_else(|| format!("expected `{{...}}`, got `{s}`"))?;
+    let end = find_matching_delim(inner, '{', '}')?;
+    if !inner[end + 1..].trim().is_empty() {
+        return Err(format!("trailing tokens after `}}` in `{s}`"));
+    }
+    Ok(&inner[..end])
+}
+
+fn find_matching_delim(s: &str, open: char, close: char) -> Result<usize, String> {
+    let mut depth = 1usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = true;
+        } else if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Ok(idx);
+            }
+        }
+    }
+    Err(format!("unclosed delimiter `{open}`"))
+}
+
+fn split_top_level(s: &str, sep: char) -> Result<Vec<&str>, String> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, ch) in s.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            c if c == sep && brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    Ok(parts)
 }
 
 /// Strips an optional disassembler prefix of the form `<offset>  ; line <N>  <instruction>`.
@@ -243,34 +670,49 @@ fn parse_const(spec: &str) -> Result<ConstValue, String> {
             }
             Ok(ConstValue::Unit)
         }
+        "Type" => Ok(ConstValue::Type(parse_type(val_str)?)),
         other => Err(format!("unsupported constant kind `{other}`")),
     }
 }
 
-fn parse_quoted_str(input: &str) -> Result<String, String> {
-    let inner = input
+fn take_quoted_str(input: &str) -> Result<(String, &str), String> {
+    let after_open = input
         .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .ok_or_else(|| format!("expected double-quoted string, got `{input}`"))?;
+        .ok_or_else(|| format!("expected opening `\"` in `{input}`"))?;
+    let mut out = String::new();
+    let mut escaped = false;
+    let mut chars = after_open.char_indices();
 
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some(other) => return Err(format!("unknown escape `\\{other}`")),
-                None => return Err("trailing backslash in string literal".to_string()),
+    while let Some((idx, ch)) = chars.next() {
+        if escaped {
+            match ch {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                other => return Err(format!("unknown escape `\\{other}`")),
             }
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            let rest = &after_open[idx + ch.len_utf8()..];
+            return Ok((out, rest));
         } else {
             out.push(ch);
         }
     }
-    Ok(out)
+
+    Err("unterminated double-quoted string literal".to_string())
+}
+
+fn parse_quoted_str(input: &str) -> Result<String, String> {
+    let (s, rest) = take_quoted_str(input)?;
+    if !rest.trim().is_empty() {
+        return Err(format!("unexpected trailing text after string literal: `{rest}`"));
+    }
+    Ok(s)
 }
 
 fn parse_u8(s: &str) -> Result<u8, String> {

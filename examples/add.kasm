@@ -1,0 +1,10 @@
+.chunk "add"
+.const Int 18
+.const Int 24
+
+Const 0
+Const 1
+Add
+; Expected result: `Int(42)`
+
+Halt
