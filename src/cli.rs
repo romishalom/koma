@@ -11,7 +11,7 @@ use crate::debug::disassemble_chunk;
 use crate::runtime::{HeapObject, ModuleObj, Value};
 use crate::vm::KomaVm;
 
-/// Parsed CLI options for `koma-vm`.
+/// Parsed CLI options for `koma`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CliOptions {
     /// Display help text and exit cleanly.
@@ -34,15 +34,15 @@ pub struct CliOptions {
     pub stats: bool,
 }
 
-/// Returns formatted help documentation for `koma-vm`.
+/// Returns formatted help documentation for `koma`.
 pub fn help_text() -> &'static str {
     "\
-koma-vm — Koma bytecode virtual machine, assembler, and disassembler
+koma — Koma bytecode virtual machine, assembler, and disassembler
 
 USAGE:
-  koma-vm <file.kbc|file.kasm> [OPTIONS]
-  koma-vm --assemble <input.kasm> [OPTIONS]
-  koma-vm -h | --help
+  koma <file.kbc|file.kasm> [OPTIONS]
+  koma --assemble <input.kasm> [OPTIONS]
+  koma -h | --help
 
 INPUTS & MODULES:
   <file.kbc|file.kasm>       Entry bytecode (.kbc) or assembly (.kasm) file to process
@@ -60,9 +60,9 @@ OUTPUT & EXECUTION OPTIONS:
   -h, --help                 Print this help message and exit
 
 EXAMPLES:
-  koma-vm examples/simple.kasm --stats
-  koma-vm --assemble examples/math.kasm --out-kbc /tmp/math.kbc --no-run
-  koma-vm entry.kasm -m math=/tmp/math.kbc --kasm
+  koma examples/simple.kasm --stats
+  koma --assemble examples/math.kasm --out-kbc /tmp/math.kbc --no-run
+  koma entry.kasm -m math=/tmp/math.kbc --kasm
 "
 }
 
@@ -143,7 +143,7 @@ where
                 opts.modules.push((name.trim().to_string(), PathBuf::from(path_str.trim())));
             }
             other if other.starts_with('-') => {
-                return Err(format!("unknown flag `{other}` (run `koma-vm --help` for usage)"));
+                return Err(format!("unknown flag `{other}` (run `koma --help` for usage)"));
             }
             path => {
                 if opts.entry_file.is_some() {
@@ -212,7 +212,7 @@ where
         load_chunk_from_path(entry_path)?
     } else {
         return Err(
-            "no input file provided; run `koma-vm --help` for usage".to_string(),
+            "no input file provided; run `koma --help` for usage".to_string(),
         );
     };
 

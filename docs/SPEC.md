@@ -85,15 +85,15 @@ All multi-byte integers in `.kbc` are serialized in **big-endian** byte order.
 
 ---
 
-## 4. Command-Line Interface (`koma-vm`)
+## 4. Command-Line Interface (`koma`)
 
-The `koma-vm` CLI parses flags and positional arguments via `parse_cli_args`, renders documentation via `help_text`, and executes commands via `run_cli`.
+The `koma` CLI parses flags and positional arguments via `parse_cli_args`, renders documentation via `help_text`, and executes commands via `run_cli`.
 
 ### 4.1 Synopsis
 ```text
-koma-vm <file.kbc|file.kasm> [OPTIONS]
-koma-vm --assemble <input.kasm> [OPTIONS]
-koma-vm -h | --help
+koma <file.kbc|file.kasm> [OPTIONS]
+koma --assemble <input.kasm> [OPTIONS]
+koma -h | --help
 ```
 ### 4.2 Supported Flags & Arguments
 
