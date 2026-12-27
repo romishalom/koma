@@ -62,25 +62,24 @@ cargo test --test bytecode_and_cli
 
 ## CLI Usage
 
-Execute a `.kbc` program with optional module imports, `.kasm` output, and heap/GC stats:
+Run a `.kbc` or `.kasm` file, load modules, or write `.kbc`/`.kasm` outputs:
 
 ```bash
-cargo run -- <program.kbc> [--module name=mod.kbc] [--kasm] [--out-kasm out.kasm] [--stats]
+koma <file.kbc|file.kasm> [-m name=path] [--out out.kbc|out.kasm] [-d] [--no-run] [-s]
+koma -a <input.kasm> [--out-kbc out.kbc] [--out-kasm out.kasm] [--no-run]
+koma -h
 ```
 
 | Flag | Description |
 | :--- | :--- |
-| `--module <name=path.kbc>` (`-m`) | Executes a `.kbc` module and registers its `:=` globals as a `ModuleObj` under `<name>` |
-| `--kasm` / `--disasm` | Prints `.kasm` disassembly of the entry chunk to stdout |
-| `--out-kasm <path.kasm>` | Writes `.kasm` disassembly of the entry chunk to a file |
-| `--stats` | Prints live object count, GC collection count, and reclaimed object count |
-
----
-
-## Bytecode & Assembly
-
-* **Binary format (`.kbc`):** Starts with the 4-byte `KOMA` magic header followed by format version, chunk name, bytecode buffer, line table, and constant pool (`Int`, `Float`, `Bool`, `Str`, `Unit`, `Function`, `Type`).
-* **Assembly format (`.kasm`):** Human-readable text supporting `.chunk "..."`, `.const` directives, `.byte` directives, and instruction mnemonics with optional operands.
+| `-a`, `--assemble <file.kasm>` | Assemble a `.kasm` source file as the target chunk |
+| `-m`, `--module <name=path>` | Load a `.kbc` or `.kasm` module into globals as `<name>` |
+| `--out <path>` | Write `.kbc` or `.kasm` output based on file extension |
+| `--out-kbc <path>` / `--out-kasm <path>` | Write serialized `.kbc` bytecode or disassembled `.kasm` text |
+| `-d`, `--kasm`, `--disasm` | Print `.kasm` disassembly to `stdout` |
+| `--no-run` | Stop after assembling or disassembling without executing |
+| `-s`, `--stats` | Print live object, GC collection, and reclaimed counts |
+| `-h`, `--help` | Show CLI help and exit |
 
 ---
 

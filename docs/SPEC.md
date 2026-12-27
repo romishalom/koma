@@ -85,31 +85,33 @@ All multi-byte integers in `.kbc` are serialized in **big-endian** byte order.
 
 ---
 
-## 4. Command-Line Interface (`koma`)
+## 4. Command-Line Interface (`koma-vm`)
 
-The `koma` CLI parses flags and positional arguments via `parse_cli_args` and executes them via `run_cli`.
+The `koma-vm` CLI parses flags and positional arguments via `parse_cli_args`, renders documentation via `help_text`, and executes commands via `run_cli`.
 
 ### 4.1 Synopsis
-
 ```text
-koma <file.kbc|file.kasm> [options]
-koma --assemble <input.kasm> [options]
+koma-vm <file.kbc|file.kasm> [OPTIONS]
+koma-vm --assemble <input.kasm> [OPTIONS]
+koma-vm -h | --help
 ```
-
 ### 4.2 Supported Flags & Arguments
 
-| Flag / Argument | Description |
-| :--- | :--- |
-| `<file.kbc\|file.kasm>` | Positional entry file. `.kbc` files are decoded with `Chunk::from_bytes`; `.kasm` files are assembled with `assemble_chunk`. |
-| `--assemble <input.kasm>` | Explicitly reads and assembles `<input.kasm>` as the target chunk. |
-| `--out-kbc <output.kbc>` | Serializes the loaded or assembled chunk to `<output.kbc>` using the `KOMA` binary format. |
-| `--kasm` / `--disasm` | Prints the disassembled `.kasm` text of the chunk to `stdout`. |
-| `--out-kasm <output.kasm>` | Writes the disassembled `.kasm` text of the chunk to `<output.kasm>`. |
-| `--module <name=path>` / `-m <name=path>` | Pre-loads a `.kbc` or `.kasm` module in an isolated child `KomaVm`, copies its `:=` globals into a `ModuleObj`, and binds it under `<name>` in the entry VM's `globals`. Repeatable for multiple modules. |
-| `--no-run` | Stops after assembling, disassembling, or writing output files without executing the chunk on the VM. |
-| `--stats` | After execution, prints `live_objects`, `gc_collections`, and `gc_freed` from `vm.heap`. |
+| Flag / Argument | Short | Description |
+| :--- | :--- | :--- |
+| `<file.kbc\|file.kasm>` | — | Positional entry file. `.kbc` files are decoded via `Chunk::from_bytes`; `.kasm` files are assembled via `assemble_chunk` (or auto-detected by KOMA magic header if the extension is omitted). |
+| `--assemble <input.kasm>` | `-a` | Explicitly reads and assembles `<input.kasm>` as the target chunk. Cannot be combined with a positional entry file. |
+| `--out <path>` | — | Writes output according to file extension: `.kbc` writes binary bytecode; `.kasm` writes disassembled text. Rejects other extensions. |
+| `--out-kbc <output.kbc>` | — | Serializes the chunk to `<output.kbc>` using the big-endian KOMA binary format. |
+| `--out-kasm <output.kasm>` | — | Writes disassembled .kasm text of the chunk to `<output.kasm>`. |
+| `--kasm` / `--disasm` | `-d` | Prints .kasm disassembly of the chunk to `stdout`. |
+| `--module <name=path>` | `-m` | Pre-loads a `.kbc` or `.kasm` module in an isolated child `KomaVm`, copies its `:=` globals into a `ModuleObj`, and binds it under `<name>` in `vm.globals`. Repeatable. |
+| `--no-run` | — | Stops after assembling, disassembling, or writing output files without running the chunk on the VM. |
+| `--stats` | `-s` | After execution, prints `live_objects`, `gc_collections`, and `gc_freed` from `vm.heap`. |
+| `--help` | `-h` | Prints `help_text()` to `stdout` and exits with status `0`. |
 
-### 4.3 Execution & Error Behavior
+### 4.3 Execution, Isolation & Error Handling
 
-* **Module isolation:** Each `--module name=path` runs in its own fresh `KomaVm` instance so top-level module execution does not pollute the entry VM's operand stack or call frames; only `vm.globals` entries are exported onto the resulting `ModuleObj`.
-* **Exit status:** Any CLI parse error, file I/O error, `.kbc`/`.kasm` decode/assemble error, or `VmError` formats a message to `stderr` and exits with status code `1`. Successful execution prints `result: <Value>` to `stdout` and exits with `0`.
+* **Help behavior**: Passing `-h` or `--help` prints `help_text()` and returns `Ok(())` without requiring an input file.
+* **Module isolation:** Each `-m` / `--module name=path` runs in its own clean `KomaVm` so module initialization does not leave stray values on the caller's operand stack or call frames; only `vm.globals` entries are exported onto the resulting `ModuleObj`.
+* **Exit status:** Any parse error, unsupported `--out` extension, file I/O error, `.kbc`/`.kasm` error, or `VmError` prints to `stderr` and exits with status `1`. Successful execution prints result: `<Value>` to `stdout` and exits with `0`.
