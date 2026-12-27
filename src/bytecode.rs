@@ -28,32 +28,32 @@ pub enum Opcode {
     /// Write a named field on a runtime instance: `StoreField(u16)`.
     StoreField = 0x15,
 
-    /// Add two `Int` values, two `Float` values, or concatenate two `Str` values.
+    /// Add two `Int` values, two `Uint` values, two `Float` values, or concatenate two `Str` values.
     Add = 0x20,
-    /// Subtract two `Int` or two `Float` values.
+    /// Subtract two `Int`, two `Uint` values, or two `Float` values.
     Sub = 0x21,
-    /// Multiply two `Int` or two `Float` values.
+    /// Multiply two `Int`, two `Uint` values, or two `Float` values.
     Mul = 0x22,
-    /// Divide two `Int` or two `Float` values.
+    /// Divide two `Int`, two `Uint`, or two `Float` values.
     Div = 0x23,
     /// Compare two values for equality and push a `Bool`.
     Eq = 0x24,
-    /// Compare two `Int` or `Float` values (`a < b`) and push a `Bool`.
+    /// Compare two `Int`, `Uint`, or `Float` values (`a < b`) and push a `Bool`.
     Lt = 0x25,
     /// Logical negation on a `Bool` value.
     Not = 0x26,
 
-    /// Bitwise AND on two `Int` values.
+    /// Bitwise AND on two `Int` or two `Uint` values.
     BitAnd = 0x28,
-    /// Bitwise OR on two `Int` values.
+    /// Bitwise OR on two `Int` or two `Uint` values.
     BitOr = 0x29,
-    /// Bitwise XOR on two `Int` values.
+    /// Bitwise XOR on two `Int` or two `Uint` values.
     BitXor = 0x2A,
-    /// Bitwise NOT on an `Int` value.
+    /// Bitwise NOT on an `Int` or `Uint` value.
     BitNot = 0x2B,
-    /// Bitwise shift left on an `Int` value: `Shl`.
+    /// Bitwise shift left on an `Int` or `Uint` value: `Shl`.
     Shl = 0x2C,
-    /// Bitwise arithmetic shift right on an `Int` value: `Shr`.
+    /// Bitwise arithmetic shift right on an `Int` or `Uint` value: `Shr`.
     Shr = 0x2D,
 
     /// Instantiate a standalone function object from a constant `Function`: `MakeFunction(u16)`.
@@ -294,27 +294,31 @@ fn write_const(out: &mut Vec<u8>, c: &ConstValue) -> Result<(), String> {
             out.push(1);
             out.extend_from_slice(&i.to_be_bytes());
         }
-        ConstValue::Float(f) => {
+        ConstValue::Uint(u) => {
             out.push(2);
+            out.extend_from_slice(&u.to_be_bytes());
+        }
+        ConstValue::Float(f) => {
+            out.push(3);
             out.extend_from_slice(&f.to_bits().to_be_bytes());
         }
         ConstValue::Bool(b) => {
-            out.push(3);
+            out.push(4);
             out.push(u8::from(*b));
         }
         ConstValue::Str(s) => {
-            out.push(4);
+            out.push(5);
             write_str(out, s)?;
         }
         ConstValue::Unit => {
-            out.push(5);
+            out.push(6);
         }
         ConstValue::Function(func) => {
-            out.push(6);
+            out.push(7);
             write_function(out, func)?;
         }
         ConstValue::Type(ty) => {
-            out.push(7);
+            out.push(8);
             write_type(out, ty)?;
         }
     }
@@ -326,18 +330,19 @@ fn read_const(bytes: &[u8], cursor: &mut usize) -> Result<ConstValue, String> {
     *cursor += 1;
     match tag {
         1 => Ok(ConstValue::Int(read_i64_be(bytes, cursor)?)),
-        2 => Ok(ConstValue::Float(f64::from_bits(read_u64_be(
+        2 => Ok(ConstValue::Uint(read_u64_be(bytes, cursor)?)),
+        3 => Ok(ConstValue::Float(f64::from_bits(read_u64_be(
             bytes, cursor,
         )?))),
-        3 => {
+        4 => {
             let b = *bytes.get(*cursor).ok_or("unexpected EOF in bool")?;
             *cursor += 1;
             Ok(ConstValue::Bool(b != 0))
         }
-        4 => Ok(ConstValue::Str(read_str(bytes, cursor)?)),
-        5 => Ok(ConstValue::Unit),
-        6 => Ok(ConstValue::Function(read_function(bytes, cursor)?)),
-        7 => Ok(ConstValue::Type(read_type(bytes, cursor)?)),
+        5 => Ok(ConstValue::Str(read_str(bytes, cursor)?)),
+        6 => Ok(ConstValue::Unit),
+        7 => Ok(ConstValue::Function(read_function(bytes, cursor)?)),
+        8 => Ok(ConstValue::Type(read_type(bytes, cursor)?)),
         _ => Err(format!("unknown constant tag {tag}")),
     }
 }
@@ -443,24 +448,25 @@ fn read_enum_type(bytes: &[u8], cursor: &mut usize) -> Result<EnumType, String> 
 fn write_type(out: &mut Vec<u8>, ty: &Type) -> Result<(), String> {
     match ty {
         Type::Int => out.push(1),
-        Type::Float => out.push(2),
-        Type::Bool => out.push(3),
-        Type::Str => out.push(4),
-        Type::Unit => out.push(5),
+        Type::Uint => out.push(2),
+        Type::Float => out.push(3),
+        Type::Bool => out.push(4),
+        Type::Str => out.push(5),
+        Type::Unit => out.push(6),
         Type::Callable(sig) => {
-            out.push(6);
+            out.push(7);
             write_callable_type(out, sig)?;
         }
         Type::Struct(st) => {
-            out.push(7);
+            out.push(8);
             write_struct_type(out, st)?;
         }
         Type::Enum(et) => {
-            out.push(8);
+            out.push(9);
             write_enum_type(out, et)?;
         }
-        Type::Module => out.push(9),
-        Type::Type => out.push(10),
+        Type::Module => out.push(10),
+        Type::Type => out.push(11),
     }
     Ok(())
 }
@@ -470,15 +476,16 @@ fn read_type(bytes: &[u8], cursor: &mut usize) -> Result<Type, String> {
     *cursor += 1;
     match tag {
         1 => Ok(Type::Int),
-        2 => Ok(Type::Float),
-        3 => Ok(Type::Bool),
-        4 => Ok(Type::Str),
-        5 => Ok(Type::Unit),
-        6 => Ok(Type::Callable(read_callable_type(bytes, cursor)?)),
-        7 => Ok(Type::Struct(read_struct_type(bytes, cursor)?)),
-        8 => Ok(Type::Enum(read_enum_type(bytes, cursor)?)),
-        9 => Ok(Type::Module),
-        10 => Ok(Type::Type),
+        2 => Ok(Type::Uint),
+        3 => Ok(Type::Float),
+        4 => Ok(Type::Bool),
+        5 => Ok(Type::Str),
+        6 => Ok(Type::Unit),
+        7 => Ok(Type::Callable(read_callable_type(bytes, cursor)?)),
+        8 => Ok(Type::Struct(read_struct_type(bytes, cursor)?)),
+        9 => Ok(Type::Enum(read_enum_type(bytes, cursor)?)),
+        10 => Ok(Type::Module),
+        11 => Ok(Type::Type),
         _ => Err(format!("unknown type tag {tag}")),
     }
 }

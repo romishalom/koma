@@ -4,7 +4,7 @@
 //!
 //! Supported syntax:
 //! - `.chunk "name"` to name the resulting chunk.
-//! - `.const Int <i64>`, `.const Float <f64>`, `.const Bool <true|false>`,
+//! - `.const Int <i64>`, `.const Uint <u64>`, `.const Float <f64>`, `.const Bool <true|false>`,
 //!   `.const Str "<text>"`, `.const Unit`, `.const Type <TypeExpr>`, and
 //!   `.const Function <arity> "<name>" [params: Type,...] -> <ReturnType> ... .endfn`.
 //! - Inline `.fn <arity> "<name>" [params: Type,...] -> <ReturnType> ... .endfn` blocks
@@ -105,6 +105,7 @@ pub fn disassemble_chunk(chunk: &Chunk) -> String {
 fn format_const_directive(constant: &ConstValue) -> String {
     match constant {
         ConstValue::Int(i) => format!(".const Int {i}\n"),
+        ConstValue::Uint(u) => format!(".const Uint {u}\n"),
         ConstValue::Float(f) => format!(".const Float {f}\n"),
         ConstValue::Bool(b) => format!(".const Bool {b}\n"),
         ConstValue::Str(s) => format!(".const Str \"{}\"\n", escape_str(s)),
@@ -136,6 +137,7 @@ fn format_const_directive(constant: &ConstValue) -> String {
 fn format_type(ty: &Type) -> String {
     match ty {
         Type::Int => "Int".to_string(),
+        Type::Uint => "Uint".to_string(),
         Type::Float => "Float".to_string(),
         Type::Bool => "Bool".to_string(),
         Type::Str => "Str".to_string(),
@@ -408,7 +410,7 @@ fn parse_fn_signature(arity: usize, sig_str: &str) -> Result<CallableType, Strin
 }
 
 /// Parses a [`Type`] expression:
-/// - Primitives / built-ins: `Int`, `Float`, `Bool`, `Str`, `Unit`, `Module`, `Type`
+/// - Primitives / built-ins: `Int`, `Uint`, `Float`, `Bool`, `Str`, `Unit`, `Module`, `Type`
 /// - `Struct { field: Type, ... }`
 /// - `Enum { Variant { field: Type, ... }, ... }`
 /// - `Callable(arity; [ParamTypes...]) -> ReturnType`
@@ -416,6 +418,7 @@ pub fn parse_type(input: &str) -> Result<Type, String> {
     let s = input.trim();
     match s {
         "Int" => return Ok(Type::Int),
+        "Uint" => return Ok(Type::Uint),
         "Float" => return Ok(Type::Float),
         "Bool" => return Ok(Type::Bool),
         "Str" => return Ok(Type::Str),
@@ -651,6 +654,12 @@ fn parse_const(spec: &str) -> Result<ConstValue, String> {
                 .parse::<i64>()
                 .map_err(|e| format!("invalid Int `{val_str}`: {e}"))?;
             Ok(ConstValue::Int(v))
+        }
+        "Uint" => {
+            let v = val_str
+                .parse::<u64>()
+                .map_err(|e| format!("invalid Uint `{val_str}`: {e}"))?;
+            Ok(ConstValue::Uint(v))
         }
         "Float" => {
             let v = val_str

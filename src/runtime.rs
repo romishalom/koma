@@ -10,6 +10,8 @@ use crate::memory::GcRef;
 pub enum ConstValue {
     /// Signed 64-bit integer literal.
     Int(i64),
+    /// Unsigned 64-bit integer literal.
+    Uint(u64),
     /// 64-bit floating-point literal.
     Float(f64),
     /// Boolean literal.
@@ -40,6 +42,8 @@ pub struct Function {
 pub enum Type {
     /// 64-bit integer type.
     Int,
+    /// Unsigned 64-bit integer type.
+    Uint,
     /// 64-bit floating-point type.
     Float,
     /// Boolean type.
@@ -90,6 +94,8 @@ pub struct EnumType {
 pub enum Value {
     /// 64-bit integer value.
     Int(i64),
+    /// Unsigned 64-bit integer value.
+    Uint(u64),
     /// 64-bit floating-point value.
     Float(f64),
     /// Boolean value.

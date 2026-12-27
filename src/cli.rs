@@ -286,6 +286,7 @@ fn clone_value_into_heap(
 ) -> Result<Value, String> {
     match val {
         Value::Int(i) => Ok(Value::Int(i)),
+        Value::Uint(u) => Ok(Value::Uint(u)),
         Value::Float(f) => Ok(Value::Float(f)),
         Value::Bool(b) => Ok(Value::Bool(b)),
         Value::Unit => Ok(Value::Unit),

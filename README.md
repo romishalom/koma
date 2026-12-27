@@ -34,10 +34,13 @@ koma/
 │   ├── vm.rs
 │   ├── debug.rs
 │   └── cli.rs
-└── tests/
-    ├── vm_execution.rs
-    ├── gc_and_upvalues.rs
-    └── bytecode_and_cli.rs
+├── tests/
+│   ├── vm_execution.rs
+│   ├── gc_and_upvalues.rs
+│   └── bytecode_and_cli.rs
+└── examples/
+    ├── add.kasm
+    └── math.kasm
 ```
 
 ---

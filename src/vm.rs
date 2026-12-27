@@ -36,10 +36,10 @@ pub enum VmError {
     StackUnderflow,
     /// Value or heap object did not match expected type/kind.
     TypeMismatch(&'static str),
-    /// Division by zero on `Int` or `Float`.
+    /// Division by zero on `Int`, `Uint`, or `Float`.
     DivisionByZero,
     /// Shift count outside valid `0..64` range.
-    InvalidShift(i64),
+    InvalidShift(i128),
     /// Referenced an invalid or swept [`GcRef`].
     InvalidHeapRef(GcRef),
     /// Looked up an unbound global/module name.
@@ -304,6 +304,7 @@ impl KomaVm {
                     let a = self.pop()?;
                     let out = match (a, b) {
                         (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_add(y)),
+                        (Value::Uint(x), Value::Uint(y)) => Value::Uint(x.wrapping_add(y)),
                         (Value::Float(x), Value::Float(y)) => Value::Float(x + y),
                         (Value::Obj(ra), Value::Obj(rb)) => {
                             let sa = self.extract_str_from_ref(ra)?;
@@ -319,6 +320,7 @@ impl KomaVm {
                     let a = self.pop()?;
                     let out = match (a, b) {
                         (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_sub(y)),
+                        (Value::Uint(x), Value::Uint(y)) => Value::Uint(x.wrapping_sub(y)),
                         (Value::Float(x), Value::Float(y)) => Value::Float(x - y),
                         _ => return Err(VmError::TypeMismatch("incompatible operands for `-`")),
                     };
@@ -329,6 +331,7 @@ impl KomaVm {
                     let a = self.pop()?;
                     let out = match (a, b) {
                         (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_mul(y)),
+                        (Value::Uint(x), Value::Uint(y)) => Value::Uint(x.wrapping_mul(y)),
                         (Value::Float(x), Value::Float(y)) => Value::Float(x * y),
                         _ => return Err(VmError::TypeMismatch("incompatible operands for `*`")),
                     };
@@ -338,6 +341,12 @@ impl KomaVm {
                     let b = self.pop()?;
                     let a = self.pop()?;
                     let out = match (a, b) {
+                        (Value::Uint(x), Value::Uint(y)) => {
+                            if y == 0 {
+                                return Err(VmError::DivisionByZero);
+                            }
+                            Value::Uint(x / y)
+                        }
                         (Value::Int(x), Value::Int(y)) => {
                             if y == 0 {
                                 return Err(VmError::DivisionByZero);
@@ -359,6 +368,7 @@ impl KomaVm {
                     let a = self.pop()?;
                     let equal = match (a, b) {
                         (Value::Int(x), Value::Int(y)) => x == y,
+                        (Value::Uint(x), Value::Uint(y)) => x == y,
                         (Value::Float(x), Value::Float(y)) => x == y,
                         (Value::Bool(x), Value::Bool(y)) => x == y,
                         (Value::Unit, Value::Unit) => true,
@@ -372,6 +382,7 @@ impl KomaVm {
                     let a = self.pop()?;
                     let less = match (a, b) {
                         (Value::Int(x), Value::Int(y)) => x < y,
+                        (Value::Uint(x), Value::Uint(y)) => x < y,
                         (Value::Float(x), Value::Float(y)) => x < y,
                         _ => return Err(VmError::TypeMismatch("incompatible operands for `<`")),
                     };
@@ -385,43 +396,91 @@ impl KomaVm {
                     }
                 }
                 Opcode::BitAnd => {
-                    let b = self.pop_int()?;
-                    let a = self.pop_int()?;
-                    self.stack.push(Value::Int(a & b));
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    let out = match (a, b) {
+                        (Value::Int(x), Value::Int(y)) => Value::Int(x & y),
+                        (Value::Uint(x), Value::Uint(y)) => Value::Uint(x & y),
+                        _ => return Err(VmError::TypeMismatch("incompatible operands for `&`")),
+                    };
+                    self.stack.push(out);
                 }
                 Opcode::BitOr => {
-                    let b = self.pop_int()?;
-                    let a = self.pop_int()?;
-                    self.stack.push(Value::Int(a | b));
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    let out = match (a, b) {
+                        (Value::Int(x), Value::Int(y)) => Value::Int(x | y),
+                        (Value::Uint(x), Value::Uint(y)) => Value::Uint(x | y),
+                        _ => return Err(VmError::TypeMismatch("incompatible operands for `|`")),
+                    };
+                    self.stack.push(out);
                 }
                 Opcode::BitXor => {
-                    let b = self.pop_int()?;
-                    let a = self.pop_int()?;
-                    self.stack.push(Value::Int(a ^ b));
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    let out = match (a, b) {
+                        (Value::Int(x), Value::Int(y)) => Value::Int(x ^ y),
+                        (Value::Uint(x), Value::Uint(y)) => Value::Uint(x ^ y),
+                        _ => return Err(VmError::TypeMismatch("incompatible operands for `^`")),
+                    };
+                    self.stack.push(out);
                 }
                 Opcode::BitNot => {
-                    let a = self.pop_int()?;
-                    self.stack.push(Value::Int(!a));
+                    let a = self.pop()?;
+                    let out = match a {
+                        Value::Int(x) => Value::Int(!x),
+                        Value::Uint(x) => Value::Uint(!x),
+                        _ => return Err(VmError::TypeMismatch("incompatible operand for `~`")),
+                    };
+                    self.stack.push(out);
                 }
                 Opcode::Shl => {
-                    let b = self.pop_int()?;
-                    let a = self.pop_int()?;
-                    let shift = u32::try_from(b)
-                        .ok()
-                        .filter(|&s| s < 64)
-                        .ok_or(VmError::InvalidShift(b))?;
-                    let res = a.checked_shl(shift).ok_or(VmError::InvalidShift(b))?;
-                    self.stack.push(Value::Int(res));
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    let out = match (a, b) {
+                        (Value::Int(x), Value::Int(y)) => {
+                            let shift = u32::try_from(y)
+                                .ok()
+                                .filter(|&s| s < 64)
+                                .ok_or(VmError::InvalidShift(y as i128))?;
+                            let res: i64 = x.checked_shl(shift).ok_or(VmError::InvalidShift(y as i128))?;
+                            Value::Int(res)
+                        }
+                        (Value::Uint(x), Value::Uint(y)) => {
+                            let shift = u32::try_from(y)
+                                .ok()
+                                .filter(|&s| s < 64)
+                                .ok_or(VmError::InvalidShift(y as i128))?;
+                            let res: u64 = x.checked_shl(shift).ok_or(VmError::InvalidShift(y as i128))?;
+                            Value::Uint(res)
+                        }                       
+                        _ => return Err(VmError::TypeMismatch("incompatible operands for `<<`")),
+                    };
+                    self.stack.push(out);                    
                 }
                 Opcode::Shr => {
-                    let b = self.pop_int()?;
-                    let a = self.pop_int()?;
-                    let shift = u32::try_from(b)
-                        .ok()
-                        .filter(|&s| s < 64)
-                        .ok_or(VmError::InvalidShift(b))?;
-                    let res = a.checked_shr(shift).ok_or(VmError::InvalidShift(b))?;
-                    self.stack.push(Value::Int(res));
+                    let b = self.pop()?;
+                    let a = self.pop()?;
+                    let out = match (a, b) {
+                        (Value::Int(x), Value::Int(y)) => {
+                            let shift = u32::try_from(y)
+                                .ok()
+                                .filter(|&s| s < 64)
+                                .ok_or(VmError::InvalidShift(y as i128))?;
+                            let res: i64 = x.checked_shr(shift).ok_or(VmError::InvalidShift(y as i128))?;
+                            Value::Int(res)
+                        }
+                        (Value::Uint(x), Value::Uint(y)) => {
+                            let shift = u32::try_from(y)
+                                .ok()
+                                .filter(|&s| s < 64)
+                                .ok_or(VmError::InvalidShift(y as i128))?;
+                            let res: u64 = x.checked_shr(shift).ok_or(VmError::InvalidShift(y as i128))?;
+                            Value::Uint(res)
+                        }                       
+                        _ => return Err(VmError::TypeMismatch("incompatible operands for `>>`")),
+                    };
+                    self.stack.push(out);    
                 }
                 Opcode::MakeFunction => {
                     let proto_idx = self.read_u16_from_frame(frame_idx)?;
@@ -773,6 +832,7 @@ impl KomaVm {
     fn materialize_constant(&mut self, constant: ConstValue) -> Value {
         match constant {
             ConstValue::Int(i) => Value::Int(i),
+            ConstValue::Uint(u) => Value::Uint(u),
             ConstValue::Float(f) => Value::Float(f),
             ConstValue::Bool(b) => Value::Bool(b),
             ConstValue::Unit => Value::Unit,
@@ -790,6 +850,7 @@ impl KomaVm {
     fn infer_type(&self, val: Value) -> Result<Type, VmError> {
         match val {
             Value::Int(_) => Ok(Type::Int),
+            Value::Uint(_) => Ok(Type::Uint),
             Value::Float(_) => Ok(Type::Float),
             Value::Bool(_) => Ok(Type::Bool),
             Value::Unit => Ok(Type::Unit),
@@ -876,13 +937,6 @@ impl KomaVm {
         match self.heap.get(gc_ref) {
             Some(HeapObject::Str(s)) => Ok(s.clone()),
             _ => Err(VmError::TypeMismatch("expected string object")),
-        }
-    }
-
-    fn pop_int(&mut self) -> Result<i64, VmError> {
-        match self.pop()? {
-            Value::Int(i) => Ok(i),
-            _ => Err(VmError::TypeMismatch("expected Int")),
         }
     }
 

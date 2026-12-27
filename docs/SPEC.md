@@ -8,6 +8,7 @@ Koma (`koma`) is a stack-based virtual machine written in Rust with explicit run
 
 * **Stack & binding values (`Value`):**
   * `Int(i64)` — 64-bit signed integer.
+  * `Uint(u64)` — 64-bit unsigned integer.
   * `Float(f64)` — 64-bit IEEE-754 floating-point number.
   * `Bool(bool)` — boolean value.
   * `Unit` — unit value returned when a binding or void-like operation completes.
@@ -35,7 +36,7 @@ Koma (`koma`) is a stack-based virtual machine written in Rust with explicit run
 
 * **Struct instantiation (`MakeInstance(field_count)`):** Pops `field_count` `(key, value)` pairs and the target `StructObj`. Verifies that `struct_ref` points to a `HeapObject::Struct`, rejects duplicate keys, and checks that the supplied field set matches the schema's field keys (`VmError::MissingField` if any expected key is missing or field count differs).
 * **Variant instantiation (`MakeVariant(field_count)`):** Pops `field_count` `(key, value)` payload pairs, a string `tag`, and the target `EnumObj`. Verifies that `enum_type_ref` points to a `HeapObject::Enum` and that `tag` exists in `EnumObj.variants` (`VmError::MissingField` otherwise).
-* **Bitwise shifts (`Shl`, `Shr`):** Pop shift count `b` (`Int`) and value `a` (`Int`). Requires $0 \le b < 64$; out-of-range shift counts return `VmError::InvalidShift(b)` rather than silently wrapping modulo 64.
+* **Bitwise shifts (`Shl`, `Shr`):** Pop shift count `b` (either `Int` or `Uint`) and value `a` (either `Int` or `Uint`). Requires $0 \le b < 64$; out-of-range shift counts return `VmError::InvalidShift(b)` rather than silently wrapping modulo 64.
 
 ---
 
@@ -56,12 +57,13 @@ All multi-byte integers in `.kbc` are serialized in **big-endian** byte order.
 | Tag | Variant | Payload Encoding |
 | :--- | :--- | :--- |
 | `1` | `Int(i64)` | Big-endian `i64` (8 bytes) |
-| `2` | `Float(f64)` | Big-endian `f64::to_bits()` `u64` (8 bytes) |
-| `3` | `Bool(bool)` | `0x00` for `false`, `0x01` for `true` |
-| `4` | `Str(String)` | Big-endian `u32` byte length + UTF-8 bytes |
-| `5` | `Unit` | No additional bytes |
-| `6` | `Function(Function)` | `u32` arity, `CallableType`, `u32` sub-chunk byte length + nested `.kbc` `Chunk` |
-| `7` | `Type(Type)` | Tagged `Type` (`Int`, `Float`, `Bool`, `Str`, `Unit`, `Callable`, `Struct`, `Enum`, `Module`, `Type`) |
+| `2` | `Uint(u64)` | Big-endian `u64` (8 bytes) |
+| `3` | `Float(f64)` | Big-endian `f64::to_bits()` `u64` (8 bytes) |
+| `4` | `Bool(bool)` | `0x00` for `false`, `0x01` for `true` |
+| `5` | `Str(String)` | Big-endian `u32` byte length + UTF-8 bytes |
+| `6` | `Unit` | No additional bytes |
+| `7` | `Function(Function)` | `u32` arity, `CallableType`, `u32` sub-chunk byte length + nested `.kbc` `Chunk` |
+| `8` | `Type(Type)` | Tagged `Type` (`Int`, `Uint`, `Float`, `Bool`, `Str`, `Unit`, `Callable`, `Struct`, `Enum`, `Module`, `Type`) |
 
 ---
 
@@ -74,11 +76,12 @@ All multi-byte integers in `.kbc` are serialized in **big-endian** byte order.
 * **Chunk header:** `.chunk "<name>"` sets `Chunk::name` (supports standard escapes: `\n`, `\r`, `\t`, `\"`, `\\`).
 * **Constant pool entries:** Appends to `Chunk::constants` in 0-based index order:
   * `.const Int <i64>`
+  * `.const Uint <u64>`
   * `.const Float <f64>`
   * `.const Bool <true|false>`
   * `.const Str "<text>"`
   * `.const Unit`
-  * `.const Type <TypeExpr>` where `<TypeExpr>` is `Int`, `Float`, `Bool`, `Str`, `Unit`, `Module`, `Type`, `Struct { field: Type, ... }`, `Enum { Variant { field: Type, ... }, ... }`, or `Callable(arity; [ParamTypes...]) -> ReturnType`.
+  * `.const Type <TypeExpr>` where `<TypeExpr>` is `Int`, `Uint`, `Float`, `Bool`, `Str`, `Unit`, `Module`, `Type`, `Struct { field: Type, ... }`, `Enum { Variant { field: Type, ... }, ... }`, or `Callable(arity; [ParamTypes...]) -> ReturnType`.
   * `.fn <arity> "<name>" [params: Type,...] -> <ReturnType>` ... `.endfn` (or `.const Function ...` with `.endfn`) assembles a nested function chunk and appends a `ConstValue::Function` entry.
 * **Raw bytes:** `.byte <u8|0xHH>` writes a single raw byte into `Chunk::code`.
 * **Instructions:** `<Mnemonic>` for zero-operand opcodes or `<Mnemonic> <u16>` for single-operand opcodes. Disassembler lines formatted as `<offset>  ; line <N>  <Mnemonic> [operand]` are accepted directly by `assemble_chunk` and preserve line numbers.
