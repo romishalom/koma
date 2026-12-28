@@ -29,6 +29,14 @@ For detailed design and format specifications, see:
 
 ---
 
+## Installation
+
+Install the latest version of the VM's command line interface (CLI) from [GitHub Releases](https://github.com/romishalom/koma/releases/latest).
+
+For more details regarding installation and building from source visit [`INSTALL.md`](/docs/INSTALL.md).
+
+---
+
 ## Project Layout
 
 ```text
@@ -54,24 +62,6 @@ koma/
     ├── add.kasm
     ├── math.kasm
     └── order_pricing.kasm
-```
-
----
-
-## Building & Testing
-
-Build the crate and run the integration test suite:
-
-```bash
-cargo build
-cargo test
-```
-
-Run a specific integration test target:
-
-```bash
-cargo test --test gc_and_upvalues
-cargo test --test bytecode_and_cli
 ```
 
 ---
