@@ -14,8 +14,8 @@ A stack-based virtual machine and bytecode toolchain for **Koma**, written in Ru
 
 For detailed design and format specifications, see:
 
-- **[`SPEC.md`](./SPEC.md)** — Koma VM execution model, value/type and heap object model, call frames and shared upvalues, schema/variant verification, shift bounds, `.kbc` binary bytecode format, and `koma` CLI behavior.
-- **[`KASM-SPEC.md`](./KASM-SPEC.md)** — Koma Assembly (`.kasm`) v1.0 specification, including `chunk { ... }` structure, `@<line>` line table expansion, per-chunk symbolic jump labels, all `Opcode` mnemonics, constant pool tags `1`–`9` (nested `fn` chunks, `module` maps, and `type` descriptors), and type expressions.
+- **[`SPEC.md`](./docs/SPEC.md)** — Koma VM execution model, value/type and heap object model, call frames and shared upvalues, schema/variant verification, shift bounds, `.kbc` binary bytecode format, and `koma` CLI behavior.
+- **[`KASM-SPEC.md`](./docs/KASM-SPEC.md)** — Koma Assembly (`.kasm`) v1.0 specification, including `chunk { ... }` structure, `@<line>` line table expansion, per-chunk symbolic jump labels, all `Opcode` mnemonics, constant pool tags `1`–`9` (nested `fn` chunks, `module` maps, and `type` descriptors), and type expressions.
 
 ---
 
