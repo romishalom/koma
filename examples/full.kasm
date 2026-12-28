@@ -1,0 +1,109 @@
+; Loop, module/enum setup, variant construction, tag match, and field extraction
+chunk {
+    ; Materializes and stores the "cfg" module
+    CONST 0 @1
+    MAKE_MODULE 0
+    STORE_GLOBAL 1
+    POP
+
+    ; Materializes and stores the "Result" enum with an "Ok"(int) variant
+    CONST 2 @8
+    CONST 8
+    MAKE_STRUCT 1
+    CONST 7
+    MAKE_ENUM 1
+    STORE_GLOBAL 3
+    POP
+
+    ; Initializes the loop counter and result variables
+    CONST 4 @12
+    STORE_LOCAL 0
+    POP
+    CONST 4
+    STORE_LOCAL 1
+    POP
+
+; Runs loop while the loop counter is less than `5`
+loop:
+    ; Jump to `done` if the loop counter is less than `5`
+    LOAD_LOCAL 1 @15
+    CONST 5
+    LT
+    JUMP_IF_FALSE done
+
+    ; Increments the loop result by the loop counter
+    LOAD_LOCAL 0
+    LOAD_LOCAL 1
+    ADD
+    STORE_LOCAL 0
+    POP
+
+    ; Increments the loop counter by 1
+    LOAD_LOCAL 1
+    CONST 6
+    ADD
+    STORE_LOCAL 1
+    POP
+
+    ; Continue
+    JUMP loop
+
+done:
+    ; Wrap the loop result in the "Result" enum's "Ok"(int) variant, and stores it in an new variable
+    LOAD_GLOBAL 3 @26
+    CONST 7
+    CONST 8
+    LOAD_LOCAL 0
+    MAKE_VARIANT 1
+    STORE_LOCAL 2
+    POP
+
+    ; Pattern match on the newly stored variable and check if it is of the "Ok" variant
+    ; Jump to `fallback` if the pattern match does not pass
+    LOAD_LOCAL 2 @29
+    MATCH_TAG 7
+    JUMP_IF_FALSE fallback
+
+    ; Read from the "Ok" variant of the enum and load the wrapped value
+    LOAD_LOCAL 2
+    GET_VARIANT_FIELD 8
+    ; Jump to `finish`
+    JUMP finish
+
+fallback:
+    ; Loads `-1` if the pattern matching fails
+    CONST 9
+
+finish:
+    ; Stops the VM, and return the top value
+    ; The result should be `Int(10)`
+    HALT
+
+    constants [
+        module {
+            "version": 1,
+            "inner": module {
+                "scale": 2,
+                "offset": fn ([int]) -> int {
+                    LOAD_LOCAL 0 @4
+                    CONST 0
+                    ADD
+                    RETURN
+
+                    constants [
+                        1
+                    ]
+                }
+            }
+        },
+        "cfg",
+        type int,
+        "Result",
+        0,
+        5,
+        1,
+        "Ok",
+        "value",
+        -1
+    ]
+}

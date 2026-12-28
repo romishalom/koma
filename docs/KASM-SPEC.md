@@ -238,59 +238,86 @@ Type expressions appear inside `type <type_expr>` constants, `fn ([...]) -> <ret
 ## 7. Complete Example
 
 ```
-; Loop, variant matching, and module/enum constants using labels
+; Loop, module/enum setup, variant construction, tag match, and field extraction
 chunk {
+  ; Materializes and stores the "cfg" module
   CONST 0 @1
   MAKE_MODULE 0
-  STORE_GLOBAL 0
-
-  CONST 1 @8
-  MAKE_ENUM 1
   STORE_GLOBAL 1
+  POP
 
-  CONST 2 @12
+  ; Materializes and stores the "Result" enum with an "Ok"(int) variant
+  CONST 2 @8
+  CONST 8
+  MAKE_STRUCT 1
+  CONST 7
+  MAKE_ENUM 1
+  STORE_GLOBAL 3
+  POP
+
+  ; Initializes the loop counter and result variables
+  CONST 4 @12
   STORE_LOCAL 0
-  CONST 3
+  POP
+  CONST 4
   STORE_LOCAL 1
+  POP
 
-  loop:
-    LOAD_LOCAL 1 @15
-    CONST 4
-    LT
-    JUMP_IF_FALSE done
+; Runs loop while the loop counter is less than `5`
+loop:
+  ; Jump to `done` if the loop counter is less than `5`
+  LOAD_LOCAL 1 @15
+  CONST 5
+  LT
+  JUMP_IF_FALSE done
 
-    LOAD_LOCAL 0
-    LOAD_LOCAL 1
-    ADD
-    STORE_LOCAL 0
+  ; Increments the loop result by the loop counter
+  LOAD_LOCAL 0
+  LOAD_LOCAL 1
+  ADD
+  STORE_LOCAL 0
+  POP
 
-    LOAD_LOCAL 1
-    CONST 5
-    ADD
-    STORE_LOCAL 1
-    JUMP loop
+  ; Increments the loop counter by 1
+  LOAD_LOCAL 1
+  CONST 6
+  ADD
+  STORE_LOCAL 1
+  POP
 
-  done:
-    LOAD_GLOBAL 1 @26
-    LOAD_LOCAL 0
-    MAKE_VARIANT 0
-    STORE_LOCAL 2
+  ; Continue
+  JUMP loop
 
-    LOAD_LOCAL 2 @29
-    MATCH_TAG 0
-    JUMP_IF_FALSE fallback
+done:
+  ; Wrap the loop result in the "Result" enum's "Ok"(int) variant, and stores it in an new variable
+  LOAD_GLOBAL 3 @26
+  CONST 7
+  CONST 8
+  LOAD_LOCAL 0
+  MAKE_VARIANT 1
+  STORE_LOCAL 2
+  POP
 
-    LOAD_LOCAL 2
-    GET_VARIANT_FIELD 0
-    JUMP finish
+  ; Pattern match on the newly stored variable and check if it is of the "Ok" variant
+  ; Jump to `fallback` if the pattern match does not pass
+  LOAD_LOCAL 2 @29
+  MATCH_TAG 7
+  JUMP_IF_FALSE fallback
 
-  fallback:
-    CONST 6
-    STORE_GLOBAL 2
+  ; Read from the "Ok" variant of the enum and load the wrapped value
+  LOAD_LOCAL 2
+  GET_VARIANT_FIELD 8
+  ; Jump to `finish`
+  JUMP finish
 
-  finish:
-    LOAD_GLOBAL 2
-    HALT
+fallback:
+  ; Loads `-1` if the pattern matching fails
+  CONST 9
+
+finish:
+  ; Stops the VM, and return the top value
+  ; The result should be `Int(10)`
+  HALT
 
   constants [
     module {
@@ -302,19 +329,22 @@ chunk {
           CONST 0
           ADD
           RETURN
+
+          constants [
+            1
+          ]
         }
       }
     },
-    type enum {
-      "Ok": struct { "value": int },
-      "Err": struct { "code": int }
-    },
-    0,
+    "cfg",
+    type int,
+    "Result",
     0,
     5,
     1,
+    "Ok",
+    "value",
     -1
   ]
 }
-
 ```
