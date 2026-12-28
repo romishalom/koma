@@ -1,15 +1,14 @@
 //! Call frame metadata for active function and closure invocations.
 //! Core stack-based virtual machine for executing Koma bytecode chunks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
-use crate::bytecode::Chunk;
-use crate::bytecode::Opcode;
-use crate::memory::GcRef;
-use crate::memory::GcHeap;
+use crate::bytecode::{Chunk, Opcode};
+use crate::memory::{GcRef, GcHeap};
 use crate::runtime::{
-    CallableType, ClosureObj, ConstValue, EnumObj, EnumType, Function, FunctionObj, HeapObject,
-    InstanceObj, ModuleObj, StructObj, StructType, Type, UpvalueObj, Value, VariantObj,
+    ClosureObj, ConstValue, EnumObj, FunctionObj, HeapObject,
+    InstanceObj, ModuleObj, StructObj, Type, UpvalueObj, Value, VariantObj,
 };
 
 /// Single active call frame on the VM call stack.
@@ -25,75 +24,79 @@ pub struct CallFrame {
     pub base_slot: usize,
 }
 
-/// Explicit runtime error returned by [`KomaVm`] (no exceptions).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Explicit runtime errors raised during VM execution.
+#[derive(Debug, Clone, PartialEq)]
 pub enum VmError {
-    /// Encountered an unrecognized opcode byte.
-    InvalidOpcode(u8),
-    /// Reached end of bytecode stream prematurely.
-    UnexpectedEndOfBytecode,
-    /// Operand or call stack underflow.
+    /// Operand stack underflow.
     StackUnderflow,
-    /// Value or heap object did not match expected type/kind.
+    /// Invalid or out-of-bounds instruction pointer.
+    InvalidIp,
+    /// Invalid or truncated operand in bytecode.
+    InvalidOperand,
+    /// Unknown opcode byte.
+    UnknownOpcode(u8),
+    /// Invalid constant pool index.
+    InvalidConstant(u16),
+    /// Operand type does not match instruction expectations.
     TypeMismatch(&'static str),
-    /// Division by zero on `Int`, `Uint`, or `Float`.
-    DivisionByZero,
-    /// Shift count outside valid `0..64` range.
-    InvalidShift(i128),
-    /// Referenced an invalid or swept [`GcRef`].
-    InvalidHeapRef(GcRef),
-    /// Looked up an unbound global/module name.
-    MissingBinding(String),
-    /// Looked up a missing field, variant, or upvalue slot.
-    MissingField(String),
-    /// Argument count did not match function/closure arity.
-    ArityMismatch {
-        /// Expected argument count.
-        expected: usize,
-        /// Provided argument count.
-        found: usize,
-    },
-    /// Attempted to invoke a non-callable value.
+    /// Value cannot be invoked with `Call`.
     NotCallable,
-    /// Jump target exceeded bytecode length.
-    InvalidJumpTarget(usize),
+    /// Argument count passed to `Call` does not match function arity.
+    ArityMismatch { expected: usize, got: usize },
+    /// Division or remainder by zero.
+    DivisionByZero,
+    /// Shift count outside `0..64`.
+    InvalidShift(i64),
+    /// Referenced local slot is out of bounds.
+    InvalidLocal(usize),
+    /// Referenced upvalue index is out of bounds for the active closure.
+    InvalidUpvalue(usize),
+    /// Referenced global/module binding was not found.
+    MissingBinding(String),
+    /// Referenced field, variant tag, or schema key is missing or duplicated.
+    MissingField(String),
+    /// Jump target offset is out of bounds.
+    InvalidJump(usize),
 }
 
-impl std::fmt::Display for VmError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for VmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidOpcode(b) => write!(f, "invalid opcode 0x{b:02X}"),
-            Self::UnexpectedEndOfBytecode => write!(f, "unexpected end of bytecode"),
             Self::StackUnderflow => write!(f, "operand stack underflow"),
+            Self::InvalidIp => write!(f, "invalid instruction pointer"),
+            Self::InvalidOperand => write!(f, "invalid or truncated bytecode operand"),
+            Self::UnknownOpcode(b) => write!(f, "unknown opcode 0x{b:02X}"),
+            Self::InvalidConstant(idx) => write!(f, "invalid constant index {idx}"),
             Self::TypeMismatch(msg) => write!(f, "type mismatch: {msg}"),
-            Self::DivisionByZero => write!(f, "division by zero"),
-            Self::InvalidShift(n) => write!(f, "shift count out of range (0..64): {n}"),
-            Self::InvalidHeapRef(r) => write!(f, "invalid heap reference {}", r.0),
-            Self::MissingBinding(name) => write!(f, "unbound name `{name}`"),
-            Self::MissingField(field) => write!(f, "missing member or slot `{field}`"),
-            Self::ArityMismatch { expected, found } => {
-                write!(f, "expected {expected} arguments, got {found}")
+            Self::NotCallable => write!(f, "value is not callable"),
+            Self::ArityMismatch { expected, got } => {
+                write!(f, "arity mismatch: expected {expected} arguments, got {got}")
             }
-            Self::NotCallable => write!(f, "attempted to call non-callable value"),
-            Self::InvalidJumpTarget(ip) => write!(f, "invalid jump target ip={ip}"),
+            Self::DivisionByZero => write!(f, "division by zero"),
+            Self::InvalidShift(n) => write!(f, "invalid shift count {n} (must be in 0..64)"),
+            Self::InvalidLocal(slot) => write!(f, "invalid local slot {slot}"),
+            Self::InvalidUpvalue(idx) => write!(f, "invalid upvalue index {idx}"),
+            Self::MissingBinding(name) => write!(f, "missing binding `{name}`"),
+            Self::MissingField(name) => write!(f, "missing or invalid field `{name}`"),
+            Self::InvalidJump(target) => write!(f, "invalid jump target {target}"),
         }
     }
 }
 
 impl std::error::Error for VmError {}
 
-/// Bytecode virtual machine executing Koma chunks over a mark-and-sweep GC heap.
+/// Koma stack-based virtual machine.
 pub struct KomaVm {
     /// Garbage-collected object heap.
     pub heap: GcHeap,
-    /// Operand stack.
+    /// Operand evaluation stack.
     pub stack: Vec<Value>,
-    /// Call frame stack.
-    pub frames: Vec<CallFrame>,
-    /// Global and module-level `:=` bindings.
+    /// Flat local variable storage across call frames.
+    pub locals: Vec<Value>,
+    /// Top-level / module bindings (`:=`).
     pub globals: BTreeMap<String, Value>,
-    /// Flat local slot storage indexed by `CallFrame::base_slot + slot`.
-    locals: Vec<Value>,
+    /// Active call frames.
+    pub frames: Vec<CallFrame>,
 }
 
 impl Default for KomaVm {
@@ -103,255 +106,347 @@ impl Default for KomaVm {
 }
 
 impl KomaVm {
-    /// Creates a new [`KomaVm`].
+    /// Creates a new [`KomaVm`] with an empty heap, stack, locals, globals, and call stack.
     pub fn new() -> Self {
         Self {
             heap: GcHeap::default(),
-            stack: Vec::with_capacity(256),
-            frames: Vec::with_capacity(64),
+            stack: Vec::new(),
+            locals: Vec::new(),
             globals: BTreeMap::new(),
-            locals: Vec::with_capacity(256),
+            frames: Vec::new(),
         }
     }
 
-    /// Allocates a mutable [`UpvalueObj`] cell on the heap and returns its [`GcRef`].
-    pub fn alloc_upvalue(&mut self, initial: Value) -> GcRef {
-        self.heap.alloc(HeapObject::Upvalue(UpvalueObj { value: initial }))
-    }
-
-    /// Reads the current [`Value`] stored in an upvalue cell.
-    pub fn read_upvalue(&self, upvalue_ref: GcRef) -> Result<Value, VmError> {
-        match self
-            .heap
-            .get(upvalue_ref)
-            .ok_or(VmError::InvalidHeapRef(upvalue_ref))?
-        {
-            HeapObject::Upvalue(uv) => Ok(uv.value),
-            _ => Err(VmError::TypeMismatch("expected Upvalue object")),
-        }
-    }
-
-    /// Writes a new [`Value`] into an existing upvalue cell.
-    pub fn write_upvalue(&mut self, upvalue_ref: GcRef, val: Value) -> Result<(), VmError> {
-        match self
-            .heap
-            .get_mut(upvalue_ref)
-            .ok_or(VmError::InvalidHeapRef(upvalue_ref))?
-        {
-            HeapObject::Upvalue(uv) => {
-                uv.value = val;
-                Ok(())
-            }
-            _ => Err(VmError::TypeMismatch("expected Upvalue object")),
-        }
-    }
-
-    /// Executes an entry [`Chunk`] and returns its resulting [`Value`].
-    pub fn execute_chunk(&mut self, entry_chunk: Chunk) -> Result<Value, VmError> {
-        let entry_name = entry_chunk.name.clone();
-        let entry_fn = Function {
-            arity: 0,
-            chunk: entry_chunk,
-            signature: CallableType {
-                arity: 0,
-                param_types: Vec::new(),
-                return_type: Box::new(Type::Unit),
+    /// Infers the [`Type`] of a runtime [`Value`].
+    pub fn infer_type(&self, val: Value) -> Result<Type, VmError> {
+        match val {
+            Value::Int(_) => Ok(Type::Int),
+            Value::Uint(_) => Ok(Type::Uint),
+            Value::Float(_) => Ok(Type::Float),
+            Value::Bool(_) => Ok(Type::Bool),
+            Value::Unit => Ok(Type::Unit),
+            Value::Obj(r) => match self.heap.get(r) {
+                Some(HeapObject::Str(_)) => Ok(Type::Str),
+                Some(HeapObject::Function(f)) => Ok(Type::Callable(f.function.signature.clone())),
+                Some(HeapObject::Closure(c)) => match self.heap.get(c.function_ref) {
+                    Some(HeapObject::Function(f)) => {
+                        Ok(Type::Callable(f.function.signature.clone()))
+                    }
+                    _ => Err(VmError::TypeMismatch("closure targets non-function")),
+                },
+                Some(HeapObject::Upvalue(uv)) => self.infer_type(uv.value),
+                Some(HeapObject::Struct(_)) => Ok(Type::Type),
+                Some(HeapObject::Enum(_)) => Ok(Type::Type),
+                Some(HeapObject::Instance(inst)) => match self.heap.get(inst.struct_ref) {
+                    Some(HeapObject::Struct(s)) => {
+                        let mut fields = BTreeMap::new();
+                        for (k, &v) in &inst.fields {
+                            fields.insert(k.clone(), self.infer_type(v)?);
+                        }
+                        if fields.is_empty() && !s.fields.is_empty() {
+                            return Ok(Type::Type);
+                        }
+                        Ok(Type::Struct(crate::runtime::StructType { fields }))
+                    }
+                    _ => Err(VmError::TypeMismatch("instance schema is not a Struct")),
+                },
+                Some(HeapObject::Variant(vr)) => match self.heap.get(vr.enum_type_ref) {
+                    Some(HeapObject::Enum(e)) => {
+                        let mut variants = BTreeMap::new();
+                        let mut payload_fields = BTreeMap::new();
+                        for (k, &v) in &vr.payload {
+                            payload_fields.insert(k.clone(), self.infer_type(v)?);
+                        }
+                        for tag in e.variants.keys() {
+                            if tag == &vr.tag {
+                                variants.insert(
+                                    tag.clone(),
+                                    crate::runtime::StructType {
+                                        fields: payload_fields.clone(),
+                                    },
+                                );
+                            } else {
+                                variants.insert(
+                                    tag.clone(),
+                                    crate::runtime::StructType {
+                                        fields: BTreeMap::new(),
+                                    },
+                                );
+                            }
+                        }
+                        Ok(Type::Enum(crate::runtime::EnumType { variants }))
+                    }
+                    _ => Err(VmError::TypeMismatch("variant schema is not an Enum")),
+                },
+                Some(HeapObject::Module(_)) => Ok(Type::Module),
+                Some(HeapObject::Type(_)) => Ok(Type::Type),
+                None => Err(VmError::TypeMismatch("dangling heap reference")),
             },
-        };
-        let entry_fn_ref = self.heap.alloc(HeapObject::Function(FunctionObj {
-            name: entry_name,
-            function: entry_fn,
-        }));
+        }
+    }
 
+    /// Executes a top-level [`Chunk`] and returns the resulting [`Value`].
+    pub fn execute_chunk(&mut self, chunk: Chunk) -> Result<Value, VmError> {
+        let fn_ref = self.heap.alloc(HeapObject::Function(FunctionObj {
+            function: crate::runtime::Function {
+                signature: crate::runtime::CallableType {
+                    param_types: Vec::new(),
+                    return_type: Box::new(Type::Unit),
+                },
+                chunk,
+            },
+        }));
+        let base_slot = self.locals.len();
         self.frames.push(CallFrame {
-            callee_ref: entry_fn_ref,
-            function_ref: entry_fn_ref,
+            callee_ref: fn_ref,
+            function_ref: fn_ref,
             ip: 0,
-            base_slot: 0,
+            base_slot,
         });
 
-        let result = self.run_loop();
-        self.maybe_collect_gc();
-        result
+        self.run_loop()
+    }
+
+    fn current_chunk(&self) -> Result<&Chunk, VmError> {
+        let frame = self.frames.last().ok_or(VmError::InvalidIp)?;
+        match self.heap.get(frame.function_ref) {
+            Some(HeapObject::Function(f)) => Ok(&f.function.chunk),
+            _ => Err(VmError::InvalidIp),
+        }
+    }
+
+    fn read_u8_op(&mut self) -> Result<u8, VmError> {
+        let frame_idx = self.frames.len().checked_sub(1).ok_or(VmError::InvalidIp)?;
+        let ip = self.frames[frame_idx].ip;
+        let byte = {
+            let chunk = self.current_chunk()?;
+            *chunk.code.get(ip).ok_or(VmError::InvalidIp)?
+        };
+        self.frames[frame_idx].ip = ip + 1;
+        Ok(byte)
+    }
+
+    fn read_u16_op(&mut self) -> Result<u16, VmError> {
+        let frame_idx = self.frames.len().checked_sub(1).ok_or(VmError::InvalidIp)?;
+        let ip = self.frames[frame_idx].ip;
+        let val = {
+            let chunk = self.current_chunk()?;
+            chunk.read_u16(ip).ok_or(VmError::InvalidOperand)?
+        };
+        self.frames[frame_idx].ip = ip + 2;
+        Ok(val)
+    }
+
+    fn pop(&mut self) -> Result<Value, VmError> {
+        self.stack.pop().ok_or(VmError::StackUnderflow)
+    }
+
+    fn peek(&self) -> Result<Value, VmError> {
+        self.stack.last().copied().ok_or(VmError::StackUnderflow)
+    }
+
+    fn materialize_constant(&mut self, c: &ConstValue) -> Result<Value, VmError> {
+        match c {
+            ConstValue::Int(i) => Ok(Value::Int(*i)),
+            ConstValue::Uint(u) => Ok(Value::Uint(*u)),
+            ConstValue::Float(f) => Ok(Value::Float(*f)),
+            ConstValue::Bool(b) => Ok(Value::Bool(*b)),
+            ConstValue::Str(s) => {
+                let r = self.heap.alloc(HeapObject::Str(s.clone()));
+                Ok(Value::Obj(r))
+            }
+            ConstValue::Unit => Ok(Value::Unit),
+            ConstValue::Function(func) => {
+                let r = self.heap.alloc(HeapObject::Function(FunctionObj {
+                    function: func.clone(),
+                }));
+                Ok(Value::Obj(r))
+            }
+            ConstValue::Module(m) => {
+                let mut members = BTreeMap::new();
+                for (name, val) in &m.members {
+                    let materialized = self.materialize_constant(val)?;
+                    members.insert(name.clone(), materialized);
+                }
+                let r = self.heap.alloc(HeapObject::Module(ModuleObj { members }));
+                Ok(Value::Obj(r))
+            }
+            ConstValue::Type(ty) => {
+                let r = self.heap.alloc(HeapObject::Type(ty.clone()));
+                Ok(Value::Obj(r))
+            }
+        }
+    }
+
+    fn expect_str(&self, val: Value) -> Result<String, VmError> {
+        let r = val
+            .as_gc_ref()
+            .ok_or(VmError::TypeMismatch("expected Str heap object"))?;
+        match self.heap.get(r) {
+            Some(HeapObject::Str(s)) => Ok(s.clone()),
+            _ => Err(VmError::TypeMismatch("expected Str heap object")),
+        }
     }
 
     fn run_loop(&mut self) -> Result<Value, VmError> {
-        loop {
-            let frame_idx = self.frames.len().checked_sub(1).ok_or(VmError::StackUnderflow)?;
-            let function_ref = self.frames[frame_idx].function_ref;
-            let ip = self.frames[frame_idx].ip;
-            let base_slot = self.frames[frame_idx].base_slot;
-
-            let (raw_op, code_len) = {
-                let obj = self
-                    .heap
-                    .get(function_ref)
-                    .ok_or(VmError::InvalidHeapRef(function_ref))?;
-                match obj {
-                    HeapObject::Function(f) => {
-                        let byte = *f
-                            .function
-                            .chunk
-                            .code
-                            .get(ip)
-                            .ok_or(VmError::UnexpectedEndOfBytecode)?;
-                        (byte, f.function.chunk.code.len())
-                    }
-                    _ => return Err(VmError::NotCallable),
-                }
-            };
-
-            let op = Opcode::from_u8(raw_op).ok_or(VmError::InvalidOpcode(raw_op))?;
-            self.frames[frame_idx].ip = ip + 1;
+        while !self.frames.is_empty() {
+            let raw_op = self.read_u8_op()?;
+            let op = Opcode::from_u8(raw_op).ok_or(VmError::UnknownOpcode(raw_op))?;
 
             match op {
                 Opcode::Const => {
-                    let idx = self.read_u16_from_frame(frame_idx)?;
-                    let constant = self.get_constant_from_fn(function_ref, idx)?;
-                    let val = self.materialize_constant(constant);
+                    let idx = self.read_u16_op()?;
+                    let c = {
+                        let chunk = self.current_chunk()?;
+                        chunk
+                            .constants
+                            .get(idx as usize)
+                            .cloned()
+                            .ok_or(VmError::InvalidConstant(idx))?
+                    };
+                    let val = self.materialize_constant(&c)?;
                     self.stack.push(val);
                 }
                 Opcode::Pop => {
-                    self.pop()?;
+                    let _ = self.pop()?;
                 }
                 Opcode::Dup => {
-                    let top = *self.stack.last().ok_or(VmError::StackUnderflow)?;
+                    let top = self.peek()?;
                     self.stack.push(top);
                 }
+
                 Opcode::StoreLocal => {
-                    let slot = self.read_u16_from_frame(frame_idx)? as usize;
+                    let slot = self.read_u16_op()? as usize;
                     let val = self.pop()?;
-                    let target = base_slot + slot;
-                    if self.locals.len() <= target {
-                        self.locals.resize(target + 1, Value::Unit);
+                    let base = self.frames.last().ok_or(VmError::InvalidIp)?.base_slot;
+                    let idx = base + slot;
+                    if self.locals.len() <= idx {
+                        self.locals.resize(idx + 1, Value::Unit);
                     }
-                    self.locals[target] = val;
+                    self.locals[idx] = val;
                     self.stack.push(Value::Unit);
                 }
                 Opcode::LoadLocal => {
-                    let slot = self.read_u16_from_frame(frame_idx)? as usize;
-                    let target = base_slot + slot;
-                    let val = *self.locals.get(target).unwrap_or(&Value::Unit);
+                    let slot = self.read_u16_op()? as usize;
+                    let base = self.frames.last().ok_or(VmError::InvalidIp)?.base_slot;
+                    let idx = base + slot;
+                    let val = self.locals.get(idx).copied().unwrap_or(Value::Unit);
                     self.stack.push(val);
                 }
                 Opcode::StoreGlobal => {
-                    let name_idx = self.read_u16_from_frame(frame_idx)?;
-                    let name = self.get_string_constant_from_fn(function_ref, name_idx)?;
+                    let name_idx = self.read_u16_op()?;
                     let val = self.pop()?;
+                    let name = self.const_string(name_idx)?;
                     self.globals.insert(name, val);
                     self.stack.push(Value::Unit);
                 }
                 Opcode::LoadGlobal => {
-                    let name_idx = self.read_u16_from_frame(frame_idx)?;
-                    let name = self.get_string_constant_from_fn(function_ref, name_idx)?;
+                    let name_idx = self.read_u16_op()?;
+                    let name = self.const_string(name_idx)?;
                     let val = self
                         .globals
                         .get(&name)
                         .copied()
-                        .ok_or_else(|| VmError::MissingBinding(name.clone()))?;
+                        .ok_or_else(|| VmError::MissingBinding(name))?;
                     self.stack.push(val);
                 }
+
                 Opcode::LoadField => {
-                    let field_idx = self.read_u16_from_frame(frame_idx)?;
-                    let field = self.get_string_constant_from_fn(function_ref, field_idx)?;
-                    let target_val = self.pop()?;
-                    let gc_ref = target_val
+                    let name_idx = self.read_u16_op()?;
+                    let field_name = self.const_string(name_idx)?;
+                    let target = self.pop()?;
+                    let r = target
                         .as_gc_ref()
-                        .ok_or(VmError::TypeMismatch("expected instance or module"))?;
-                    let resolved = match self.heap.get(gc_ref).ok_or(VmError::InvalidHeapRef(gc_ref))?
-                    {
-                        HeapObject::Instance(inst) => *inst
+                        .ok_or(VmError::TypeMismatch("LoadField requires an object"))?;
+                    let val = match self.heap.get(r) {
+                        Some(HeapObject::Instance(inst)) => inst
                             .fields
-                            .get(&field)
-                            .ok_or_else(|| VmError::MissingField(field.clone()))?,
-                        HeapObject::Module(m) => *m
-                            .bindings
-                            .get(&field)
-                            .ok_or_else(|| VmError::MissingField(field.clone()))?,
-                        _ => {
-                            return Err(VmError::TypeMismatch(
-                                "LoadField requires an instance or module",
-                            ))
-                        }
+                            .get(&field_name)
+                            .copied()
+                            .ok_or_else(|| VmError::MissingField(field_name))?,
+                        Some(HeapObject::Module(m)) => m
+                            .members
+                            .get(&field_name)
+                            .copied()
+                            .ok_or_else(|| VmError::MissingField(field_name))?,
+                        _ => return Err(VmError::TypeMismatch("LoadField target not an Instance or Module")),
                     };
-                    self.stack.push(resolved);
+                    self.stack.push(val);
                 }
                 Opcode::StoreField => {
-                    let field_idx = self.read_u16_from_frame(frame_idx)?;
-                    let field = self.get_string_constant_from_fn(function_ref, field_idx)?;
+                    let name_idx = self.read_u16_op()?;
+                    let field_name = self.const_string(name_idx)?;
                     let new_val = self.pop()?;
-                    let target_val = self.pop()?;
-                    let gc_ref = target_val
+                    let target = self.pop()?;
+                    let r = target
                         .as_gc_ref()
-                        .ok_or(VmError::TypeMismatch("expected instance"))?;
-                    match self
-                        .heap
-                        .get_mut(gc_ref)
-                        .ok_or(VmError::InvalidHeapRef(gc_ref))?
-                    {
-                        HeapObject::Instance(inst) => {
-                            if !inst.fields.contains_key(&field) {
-                                return Err(VmError::MissingField(field));
+                        .ok_or(VmError::TypeMismatch("StoreField requires an Instance"))?;
+                    match self.heap.get_mut(r) {
+                        Some(HeapObject::Instance(inst)) => {
+                            if !inst.fields.contains_key(&field_name) {
+                                return Err(VmError::MissingField(field_name));
                             }
-                            inst.fields.insert(field, new_val);
-                            self.stack.push(Value::Unit);
+                            inst.fields.insert(field_name, new_val);
                         }
-                        _ => return Err(VmError::TypeMismatch("StoreField requires an instance")),
+                        _ => return Err(VmError::TypeMismatch("StoreField target not an Instance")),
                     }
+                    self.stack.push(Value::Unit);
                 }
+
                 Opcode::Add => {
                     let b = self.pop()?;
                     let a = self.pop()?;
-                    let out = match (a, b) {
+                    let res = match (a, b) {
                         (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_add(y)),
                         (Value::Uint(x), Value::Uint(y)) => Value::Uint(x.wrapping_add(y)),
                         (Value::Float(x), Value::Float(y)) => Value::Float(x + y),
-                        (Value::Obj(ra), Value::Obj(rb)) => {
-                            let sa = self.extract_str_from_ref(ra)?;
-                            let sb = self.extract_str_from_ref(rb)?;
-                            Value::Obj(self.heap.alloc(HeapObject::Str(sa + &sb)))
+                        (Value::Obj(_), Value::Obj(_)) => {
+                            let sa = self.expect_str(a)?;
+                            let sb = self.expect_str(b)?;
+                            let r = self.heap.alloc(HeapObject::Str(format!("{sa}{sb}")));
+                            Value::Obj(r)
                         }
                         _ => return Err(VmError::TypeMismatch("incompatible operands for `+`")),
                     };
-                    self.stack.push(out);
+                    self.stack.push(res);
                 }
                 Opcode::Sub => {
                     let b = self.pop()?;
                     let a = self.pop()?;
-                    let out = match (a, b) {
+                    let res = match (a, b) {
                         (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_sub(y)),
                         (Value::Uint(x), Value::Uint(y)) => Value::Uint(x.wrapping_sub(y)),
                         (Value::Float(x), Value::Float(y)) => Value::Float(x - y),
                         _ => return Err(VmError::TypeMismatch("incompatible operands for `-`")),
                     };
-                    self.stack.push(out);
+                    self.stack.push(res);
                 }
                 Opcode::Mul => {
                     let b = self.pop()?;
                     let a = self.pop()?;
-                    let out = match (a, b) {
+                    let res = match (a, b) {
                         (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_mul(y)),
                         (Value::Uint(x), Value::Uint(y)) => Value::Uint(x.wrapping_mul(y)),
                         (Value::Float(x), Value::Float(y)) => Value::Float(x * y),
                         _ => return Err(VmError::TypeMismatch("incompatible operands for `*`")),
                     };
-                    self.stack.push(out);
+                    self.stack.push(res);
                 }
                 Opcode::Div => {
                     let b = self.pop()?;
                     let a = self.pop()?;
-                    let out = match (a, b) {
+                    let res = match (a, b) {
+                        (Value::Int(x), Value::Int(y)) => {
+                            if y == 0 {
+                                return Err(VmError::DivisionByZero);
+                            }
+                            Value::Int(x.wrapping_div(y))
+                        }
                         (Value::Uint(x), Value::Uint(y)) => {
                             if y == 0 {
                                 return Err(VmError::DivisionByZero);
                             }
                             Value::Uint(x / y)
-                        }
-                        (Value::Int(x), Value::Int(y)) => {
-                            if y == 0 {
-                                return Err(VmError::DivisionByZero);
-                            }
-                            Value::Int(x / y)
                         }
                         (Value::Float(x), Value::Float(y)) => {
                             if y == 0.0 {
@@ -361,141 +456,157 @@ impl KomaVm {
                         }
                         _ => return Err(VmError::TypeMismatch("incompatible operands for `/`")),
                     };
-                    self.stack.push(out);
+                    self.stack.push(res);
                 }
                 Opcode::Eq => {
                     let b = self.pop()?;
                     let a = self.pop()?;
-                    let equal = match (a, b) {
+                    let eq = match (a, b) {
                         (Value::Int(x), Value::Int(y)) => x == y,
                         (Value::Uint(x), Value::Uint(y)) => x == y,
                         (Value::Float(x), Value::Float(y)) => x == y,
                         (Value::Bool(x), Value::Bool(y)) => x == y,
                         (Value::Unit, Value::Unit) => true,
-                        (Value::Obj(ra), Value::Obj(rb)) => ra == rb,
+                        (Value::Obj(r1), Value::Obj(r2)) => {
+                            if r1 == r2 {
+                                true
+                            } else if let (Some(HeapObject::Str(s1)), Some(HeapObject::Str(s2))) =
+                                (self.heap.get(r1), self.heap.get(r2))
+                            {
+                                s1 == s2
+                            } else {
+                                false
+                            }
+                        }
                         _ => false,
                     };
-                    self.stack.push(Value::Bool(equal));
+                    self.stack.push(Value::Bool(eq));
                 }
                 Opcode::Lt => {
                     let b = self.pop()?;
                     let a = self.pop()?;
-                    let less = match (a, b) {
+                    let lt = match (a, b) {
                         (Value::Int(x), Value::Int(y)) => x < y,
                         (Value::Uint(x), Value::Uint(y)) => x < y,
                         (Value::Float(x), Value::Float(y)) => x < y,
                         _ => return Err(VmError::TypeMismatch("incompatible operands for `<`")),
                     };
-                    self.stack.push(Value::Bool(less));
+                    self.stack.push(Value::Bool(lt));
                 }
                 Opcode::Not => {
                     let v = self.pop()?;
                     match v {
                         Value::Bool(b) => self.stack.push(Value::Bool(!b)),
-                        _ => return Err(VmError::TypeMismatch("expected Bool for `!`")),
+                        _ => return Err(VmError::TypeMismatch("`!` requires Bool")),
                     }
                 }
+
                 Opcode::BitAnd => {
                     let b = self.pop()?;
                     let a = self.pop()?;
-                    let out = match (a, b) {
+                    let res = match (a, b) {
                         (Value::Int(x), Value::Int(y)) => Value::Int(x & y),
                         (Value::Uint(x), Value::Uint(y)) => Value::Uint(x & y),
-                        _ => return Err(VmError::TypeMismatch("incompatible operands for `&`")),
+                        _ => return Err(VmError::TypeMismatch("`&` requires Int or Uint")),
                     };
-                    self.stack.push(out);
+                    self.stack.push(res);
                 }
                 Opcode::BitOr => {
                     let b = self.pop()?;
                     let a = self.pop()?;
-                    let out = match (a, b) {
+                    let res = match (a, b) {
                         (Value::Int(x), Value::Int(y)) => Value::Int(x | y),
                         (Value::Uint(x), Value::Uint(y)) => Value::Uint(x | y),
-                        _ => return Err(VmError::TypeMismatch("incompatible operands for `|`")),
+                        _ => return Err(VmError::TypeMismatch("`|` requires Int or Uint")),
                     };
-                    self.stack.push(out);
+                    self.stack.push(res);
                 }
                 Opcode::BitXor => {
                     let b = self.pop()?;
                     let a = self.pop()?;
-                    let out = match (a, b) {
+                    let res = match (a, b) {
                         (Value::Int(x), Value::Int(y)) => Value::Int(x ^ y),
                         (Value::Uint(x), Value::Uint(y)) => Value::Uint(x ^ y),
-                        _ => return Err(VmError::TypeMismatch("incompatible operands for `^`")),
+                        _ => return Err(VmError::TypeMismatch("`^` requires Int or Uint")),
                     };
-                    self.stack.push(out);
+                    self.stack.push(res);
                 }
                 Opcode::BitNot => {
                     let a = self.pop()?;
-                    let out = match a {
+                    let res = match a {
                         Value::Int(x) => Value::Int(!x),
                         Value::Uint(x) => Value::Uint(!x),
-                        _ => return Err(VmError::TypeMismatch("incompatible operand for `~`")),
+                        _ => return Err(VmError::TypeMismatch("`~` requires Int or Uint")),
                     };
-                    self.stack.push(out);
+                    self.stack.push(res);
                 }
                 Opcode::Shl => {
-                    let b = self.pop()?;
-                    let a = self.pop()?;
-                    let out = match (a, b) {
-                        (Value::Int(x), Value::Int(y)) => {
-                            let shift = u32::try_from(y)
-                                .ok()
-                                .filter(|&s| s < 64)
-                                .ok_or(VmError::InvalidShift(y as i128))?;
-                            let res: i64 = x.checked_shl(shift).ok_or(VmError::InvalidShift(y as i128))?;
-                            Value::Int(res)
+                    let shift_val = self.pop()?;
+                    let lhs = self.pop()?;
+                    let shift = match shift_val {
+                        Value::Int(n) => {
+                            if !(0..64).contains(&n) {
+                                return Err(VmError::InvalidShift(n));
+                            }
+                            n as u32
                         }
-                        (Value::Uint(x), Value::Uint(y)) => {
-                            let shift = u32::try_from(y)
-                                .ok()
-                                .filter(|&s| s < 64)
-                                .ok_or(VmError::InvalidShift(y as i128))?;
-                            let res: u64 = x.checked_shl(shift).ok_or(VmError::InvalidShift(y as i128))?;
-                            Value::Uint(res)
-                        }                       
-                        _ => return Err(VmError::TypeMismatch("incompatible operands for `<<`")),
+                        Value::Uint(n) => {
+                            if n >= 64 {
+                                return Err(VmError::InvalidShift(n as i64));
+                            }
+                            n as u32
+                        }
+                        _ => return Err(VmError::TypeMismatch("shift count must be Int or Uint")),
                     };
-                    self.stack.push(out);                    
+                    let res = match lhs {
+                        Value::Int(x) => Value::Int(x << shift),
+                        Value::Uint(x) => Value::Uint(x << shift),
+                        _ => return Err(VmError::TypeMismatch("`<<` requires Int or Uint")),
+                    };
+                    self.stack.push(res);
                 }
                 Opcode::Shr => {
-                    let b = self.pop()?;
-                    let a = self.pop()?;
-                    let out = match (a, b) {
-                        (Value::Int(x), Value::Int(y)) => {
-                            let shift = u32::try_from(y)
-                                .ok()
-                                .filter(|&s| s < 64)
-                                .ok_or(VmError::InvalidShift(y as i128))?;
-                            let res: i64 = x.checked_shr(shift).ok_or(VmError::InvalidShift(y as i128))?;
-                            Value::Int(res)
+                    let shift_val = self.pop()?;
+                    let lhs = self.pop()?;
+                    let shift = match shift_val {
+                        Value::Int(n) => {
+                            if !(0..64).contains(&n) {
+                                return Err(VmError::InvalidShift(n));
+                            }
+                            n as u32
                         }
-                        (Value::Uint(x), Value::Uint(y)) => {
-                            let shift = u32::try_from(y)
-                                .ok()
-                                .filter(|&s| s < 64)
-                                .ok_or(VmError::InvalidShift(y as i128))?;
-                            let res: u64 = x.checked_shr(shift).ok_or(VmError::InvalidShift(y as i128))?;
-                            Value::Uint(res)
-                        }                       
-                        _ => return Err(VmError::TypeMismatch("incompatible operands for `>>`")),
+                        Value::Uint(n) => {
+                            if n >= 64 {
+                                return Err(VmError::InvalidShift(n as i64));
+                            }
+                            n as u32
+                        }
+                        _ => return Err(VmError::TypeMismatch("shift count must be Int or Uint")),
                     };
-                    self.stack.push(out);    
+                    let res = match lhs {
+                        Value::Int(x) => Value::Int(x >> shift),
+                        Value::Uint(x) => Value::Uint(x >> shift),
+                        _ => return Err(VmError::TypeMismatch("`>>` requires Int or Uint")),
+                    };
+                    self.stack.push(res);
                 }
+
                 Opcode::MakeFunction => {
-                    let proto_idx = self.read_u16_from_frame(frame_idx)?;
-                    let fn_const = match self.get_constant_from_fn(function_ref, proto_idx)? {
-                        ConstValue::Function(f) => f,
-                        _ => return Err(VmError::TypeMismatch("expected Function constant")),
+                    let const_idx = self.read_u16_op()?;
+                    let func = {
+                        let chunk = self.current_chunk()?;
+                        match chunk.constants.get(const_idx as usize) {
+                            Some(ConstValue::Function(f)) => f.clone(),
+                            _ => return Err(VmError::InvalidConstant(const_idx)),
+                        }
                     };
-                    let fn_ref = self.heap.alloc(HeapObject::Function(FunctionObj {
-                        name: fn_const.chunk.name.clone(),
-                        function: fn_const,
+                    let r = self.heap.alloc(HeapObject::Function(FunctionObj {
+                        function: func,
                     }));
-                    self.stack.push(Value::Obj(fn_ref));
+                    self.stack.push(Value::Obj(r));
                 }
                 Opcode::MakeClosure => {
-                    let upvalue_count = self.read_u16_from_frame(frame_idx)? as usize;
+                    let upvalue_count = self.read_u16_op()? as usize;
                     let fn_val = self.pop()?;
                     let target_fn_ref = fn_val.as_gc_ref().ok_or(VmError::NotCallable)?;
                     match self.heap.get(target_fn_ref) {
@@ -534,483 +645,309 @@ impl KomaVm {
                     self.stack.push(Value::Obj(closure_ref));
                 }
                 Opcode::MakeStruct => {
-                    let field_count = self.read_u16_from_frame(frame_idx)? as usize;
-                    let mut fields = BTreeMap::new();
+                    let field_count = self.read_u16_op()? as usize;
+                    let mut pairs = Vec::with_capacity(field_count);
                     for _ in 0..field_count {
-                        let ref_val = self.pop()?;
-                        let field_ref = ref_val
-                            .as_gc_ref()
-                            .ok_or(VmError::TypeMismatch("struct field schema must be GcRef"))?;
                         let name_val = self.pop()?;
-                        let name = self.extract_str_from_value(name_val)?;
-                        fields.insert(name, field_ref);
+                        let field_val = self.pop()?;
+                        let field_name = self.expect_str(name_val)?;
+                        let field_ref = field_val
+                            .as_gc_ref()
+                            .ok_or(VmError::TypeMismatch("MakeStruct field must be GcRef"))?;
+                        pairs.push((field_name, field_ref));
                     }
-                    let name_val = self.pop()?;
-                    let name = self.extract_str_from_value(name_val)?;
-                    let struct_ref = self.heap.alloc(HeapObject::Struct(StructObj {
-                        name,
-                        fields,
-                    }));
-                    self.stack.push(Value::Obj(struct_ref));
+
+                    let mut fields = BTreeMap::new();
+                    for (k, v) in pairs.into_iter().rev() {
+                        if fields.insert(k.clone(), v).is_some() {
+                            return Err(VmError::MissingField(format!("duplicate field `{k}`")));
+                        }
+                    }
+
+                    let r = self
+                        .heap
+                        .alloc(HeapObject::Struct(StructObj { fields }));
+                    self.stack.push(Value::Obj(r));
                 }
                 Opcode::MakeEnum => {
-                    let variant_count = self.read_u16_from_frame(frame_idx)? as usize;
-                    let mut variants = BTreeMap::new();
+                    let variant_count = self.read_u16_op()? as usize;
+                    let mut pairs = Vec::with_capacity(variant_count);
                     for _ in 0..variant_count {
-                        let ref_val = self.pop()?;
-                        let var_ref = ref_val
-                            .as_gc_ref()
-                            .ok_or(VmError::TypeMismatch("enum variant must be GcRef"))?;
                         let name_val = self.pop()?;
-                        let name = self.extract_str_from_value(name_val)?;
-                        variants.insert(name, var_ref);
+                        let var_val = self.pop()?;
+                        let tag = self.expect_str(name_val)?;
+                        let var_ref = var_val
+                            .as_gc_ref()
+                            .ok_or(VmError::TypeMismatch("MakeEnum variant must be GcRef"))?;
+                        pairs.push((tag, var_ref));
                     }
-                    let name_val = self.pop()?;
-                    let name = self.extract_str_from_value(name_val)?;
-                    let enum_ref = self.heap.alloc(HeapObject::Enum(EnumObj {
-                        name,
-                        variants,
-                    }));
-                    self.stack.push(Value::Obj(enum_ref));
+
+                    let mut variants = BTreeMap::new();
+                    for (k, v) in pairs.into_iter().rev() {
+                        if variants.insert(k.clone(), v).is_some() {
+                            return Err(VmError::MissingField(format!("duplicate variant `{k}`")));
+                        }
+                    }
+
+                    let r = self
+                        .heap
+                        .alloc(HeapObject::Enum(EnumObj { variants }));
+                    self.stack.push(Value::Obj(r));
                 }
                 Opcode::MakeInstance => {
-                    let field_count = self.read_u16_from_frame(frame_idx)? as usize;
-                    let mut fields = BTreeMap::new();
+                    let field_count = self.read_u16_op()? as usize;
+                    let mut pairs = Vec::with_capacity(field_count);
                     for _ in 0..field_count {
                         let val = self.pop()?;
                         let key_val = self.pop()?;
-                        let key = self.extract_str_from_value(key_val)?;
-                        if fields.insert(key.clone(), val).is_some() {
-                            return Err(VmError::TypeMismatch("duplicate instance field"));
-                        }
+                        let key = self.expect_str(key_val)?;
+                        pairs.push((key, val));
                     }
-                    let struct_val = self.pop()?;
-                    let struct_ref = struct_val
+                    let schema_val = self.pop()?;
+                    let struct_ref = schema_val
                         .as_gc_ref()
-                        .ok_or(VmError::TypeMismatch("expected Struct schema GcRef"))?;
+                        .ok_or(VmError::TypeMismatch("MakeInstance requires Struct schema"))?;
 
-                    let schema_keys: Vec<String> = match self.heap.get(struct_ref) {
+                    let expected_keys: BTreeSet<String> = match self.heap.get(struct_ref) {
                         Some(HeapObject::Struct(s)) => s.fields.keys().cloned().collect(),
-                        _ => {
-                            return Err(VmError::TypeMismatch(
-                                "MakeInstance requires a Struct object",
-                            ))
-                        }
+                        _ => return Err(VmError::TypeMismatch("MakeInstance schema is not Struct")),
                     };
 
-                    if fields.len() != schema_keys.len() {
-                        return Err(VmError::MissingField(format!(
-                            "expected {} fields, got {}",
-                            schema_keys.len(),
-                            fields.len()
-                        )));
-                    }
-                    for expected_key in schema_keys {
-                        if !fields.contains_key(&expected_key) {
-                            return Err(VmError::MissingField(expected_key));
+                    let mut fields = BTreeMap::new();
+                    for (k, v) in pairs.into_iter().rev() {
+                        if fields.insert(k.clone(), v).is_some() {
+                            return Err(VmError::MissingField(format!("duplicate field `{k}`")));
                         }
                     }
 
-                    let inst_ref = self.heap.alloc(HeapObject::Instance(InstanceObj {
+                    if fields.len() != expected_keys.len()
+                        || !expected_keys.iter().all(|k| fields.contains_key(k))
+                    {
+                        return Err(VmError::MissingField(
+                            "instance fields do not match Struct schema".to_string(),
+                        ));
+                    }
+
+                    let r = self.heap.alloc(HeapObject::Instance(InstanceObj {
                         struct_ref,
                         fields,
                     }));
-                    self.stack.push(Value::Obj(inst_ref));
+                    self.stack.push(Value::Obj(r));
                 }
                 Opcode::MakeVariant => {
-                    let field_count = self.read_u16_from_frame(frame_idx)? as usize;
-                    let mut payload = BTreeMap::new();
+                    let field_count = self.read_u16_op()? as usize;
+                    let mut payload_pairs = Vec::with_capacity(field_count);
                     for _ in 0..field_count {
                         let val = self.pop()?;
                         let key_val = self.pop()?;
-                        let key = self.extract_str_from_value(key_val)?;
-                        payload.insert(key, val);
+                        let key = self.expect_str(key_val)?;
+                        payload_pairs.push((key, val));
                     }
                     let tag_val = self.pop()?;
-                    let tag = self.extract_str_from_value(tag_val)?;
+                    let tag = self.expect_str(tag_val)?;
                     let enum_val = self.pop()?;
                     let enum_type_ref = enum_val
                         .as_gc_ref()
-                        .ok_or(VmError::TypeMismatch("expected Enum schema GcRef"))?;
+                        .ok_or(VmError::TypeMismatch("MakeVariant requires Enum schema"))?;
 
-                    let has_variant = match self.heap.get(enum_type_ref) {
-                        Some(HeapObject::Enum(e)) => e.variants.contains_key(&tag),
-                        _ => {
-                            return Err(VmError::TypeMismatch(
-                                "MakeVariant requires an Enum object",
-                            ))
+                    match self.heap.get(enum_type_ref) {
+                        Some(HeapObject::Enum(e)) => {
+                            if !e.variants.contains_key(&tag) {
+                                return Err(VmError::MissingField(tag));
+                            }
                         }
-                    };
-                    if !has_variant {
-                        return Err(VmError::MissingField(format!("variant `{tag}`")));
+                        _ => return Err(VmError::TypeMismatch("MakeVariant schema is not Enum")),
                     }
 
-                    let var_ref = self.heap.alloc(HeapObject::Variant(VariantObj {
+                    let mut payload = BTreeMap::new();
+                    for (k, v) in payload_pairs.into_iter().rev() {
+                        payload.insert(k, v);
+                    }
+
+                    let r = self.heap.alloc(HeapObject::Variant(VariantObj {
                         enum_type_ref,
                         tag,
                         payload,
                     }));
-                    self.stack.push(Value::Obj(var_ref));
+                    self.stack.push(Value::Obj(r));
                 }
                 Opcode::MakeModule => {
-                    let entry_count = self.read_u16_from_frame(frame_idx)? as usize;
-                    let mut bindings = BTreeMap::new();
-                    for _ in 0..entry_count {
+                    let binding_count = self.read_u16_op()? as usize;
+                    let mut entries = Vec::with_capacity(binding_count);
+                    for _ in 0..binding_count {
                         let val = self.pop()?;
                         let key_val = self.pop()?;
-                        let key = self.extract_str_from_value(key_val)?;
-                        bindings.insert(key, val);
+                        let key = self.expect_str(key_val)?;
+                        entries.push((key, val));
                     }
-                    let name_val = self.pop()?;
-                    let name = self.extract_str_from_value(name_val)?;
-                    let mod_ref = self.heap.alloc(HeapObject::Module(ModuleObj {
-                        name,
-                        bindings,
+
+                    let mut bindings = BTreeMap::new();
+                    for (k, v) in entries.into_iter().rev() {
+                        bindings.insert(k, v);
+                    }
+
+                    let r = self.heap.alloc(HeapObject::Module(ModuleObj {
+                        members: bindings,
                     }));
-                    self.stack.push(Value::Obj(mod_ref));
+                    self.stack.push(Value::Obj(r));
                 }
                 Opcode::GetVariantField => {
-                    let field_idx = self.read_u16_from_frame(frame_idx)?;
-                    let field = self.get_string_constant_from_fn(function_ref, field_idx)?;
-                    let target_val = self.pop()?;
-                    let gc_ref = target_val
+                    let name_idx = self.read_u16_op()?;
+                    let field_name = self.const_string(name_idx)?;
+                    let v_val = self.pop()?;
+                    let r = v_val
                         .as_gc_ref()
-                        .ok_or(VmError::TypeMismatch("expected variant value"))?;
-                    let val = match self.heap.get(gc_ref).ok_or(VmError::InvalidHeapRef(gc_ref))?
-                    {
-                        HeapObject::Variant(v) => *v
+                        .ok_or(VmError::TypeMismatch("GetVariantField requires Variant"))?;
+                    let val = match self.heap.get(r) {
+                        Some(HeapObject::Variant(vr)) => vr
                             .payload
-                            .get(&field)
-                            .ok_or_else(|| VmError::MissingField(field.clone()))?,
-                        _ => {
-                            return Err(VmError::TypeMismatch(
-                                "GetVariantField requires a Variant object",
-                            ))
-                        }
+                            .get(&field_name)
+                            .copied()
+                            .ok_or_else(|| VmError::MissingField(field_name))?,
+                        _ => return Err(VmError::TypeMismatch("GetVariantField requires Variant")),
                     };
                     self.stack.push(val);
                 }
+                Opcode::TypeOf => {
+                    let v = self.pop()?;
+                    let ty = self.infer_type(v)?;
+                    let r = self.heap.alloc(HeapObject::Type(ty));
+                    self.stack.push(Value::Obj(r));
+                }
                 Opcode::LoadCapture => {
-                    let capture_idx = self.read_u16_from_frame(frame_idx)? as usize;
-                    let callee_ref = self.frames[frame_idx].callee_ref;
-                    let upvalue_ref = match self
-                        .heap
-                        .get(callee_ref)
-                        .ok_or(VmError::InvalidHeapRef(callee_ref))?
-                    {
-                        HeapObject::Closure(c) => *c
+                    let uv_idx = self.read_u16_op()? as usize;
+                    let callee_ref = self.frames.last().ok_or(VmError::InvalidIp)?.callee_ref;
+                    let uv_ref = match self.heap.get(callee_ref) {
+                        Some(HeapObject::Closure(c)) => *c
                             .upvalues
-                            .get(capture_idx)
-                            .ok_or_else(|| VmError::MissingField(format!("upvalue[{capture_idx}]")))?,
-                        _ => return Err(VmError::TypeMismatch("LoadCapture requires a Closure")),
+                            .get(uv_idx)
+                            .ok_or(VmError::InvalidUpvalue(uv_idx))?,
+                        _ => return Err(VmError::TypeMismatch("LoadCapture outside Closure")),
                     };
-                    let val = self.read_upvalue(upvalue_ref)?;
+                    let val = match self.heap.get(uv_ref) {
+                        Some(HeapObject::Upvalue(uv)) => uv.value,
+                        _ => return Err(VmError::TypeMismatch("invalid Upvalue reference")),
+                    };
                     self.stack.push(val);
                 }
                 Opcode::StoreCapture => {
-                    let capture_idx = self.read_u16_from_frame(frame_idx)? as usize;
+                    let uv_idx = self.read_u16_op()? as usize;
                     let new_val = self.pop()?;
-                    let callee_ref = self.frames[frame_idx].callee_ref;
-                    let upvalue_ref = match self
-                        .heap
-                        .get(callee_ref)
-                        .ok_or(VmError::InvalidHeapRef(callee_ref))?
-                    {
-                        HeapObject::Closure(c) => *c
+                    let callee_ref = self.frames.last().ok_or(VmError::InvalidIp)?.callee_ref;
+                    let uv_ref = match self.heap.get(callee_ref) {
+                        Some(HeapObject::Closure(c)) => *c
                             .upvalues
-                            .get(capture_idx)
-                            .ok_or_else(|| VmError::MissingField(format!("upvalue[{capture_idx}]")))?,
-                        _ => return Err(VmError::TypeMismatch("StoreCapture requires a Closure")),
+                            .get(uv_idx)
+                            .ok_or(VmError::InvalidUpvalue(uv_idx))?,
+                        _ => return Err(VmError::TypeMismatch("StoreCapture outside Closure")),
                     };
-                    self.write_upvalue(upvalue_ref, new_val)?;
+                    match self.heap.get_mut(uv_ref) {
+                        Some(HeapObject::Upvalue(uv)) => uv.value = new_val,
+                        _ => return Err(VmError::TypeMismatch("invalid Upvalue reference")),
+                    }
                     self.stack.push(Value::Unit);
                 }
-                Opcode::TypeOf => {
-                    let top_val = *self.stack.last().ok_or(VmError::StackUnderflow)?;
-                    let ty = self.infer_type(top_val)?;
-                    let type_ref = self.heap.alloc(HeapObject::Type(ty));
-                    self.stack.push(Value::Obj(type_ref));
-                }
+
                 Opcode::Jump => {
-                    let target = self.read_u16_from_frame(frame_idx)? as usize;
+                    let target = self.read_u16_op()? as usize;
+                    let code_len = self.current_chunk()?.code.len();
                     if target > code_len {
-                        return Err(VmError::InvalidJumpTarget(target));
+                        return Err(VmError::InvalidJump(target));
                     }
-                    self.frames[frame_idx].ip = target;
+                    self.frames.last_mut().ok_or(VmError::InvalidIp)?.ip = target;
                 }
                 Opcode::JumpIfFalse => {
-                    let target = self.read_u16_from_frame(frame_idx)? as usize;
+                    let target = self.read_u16_op()? as usize;
                     let cond = self.pop()?;
-                    match cond {
-                        Value::Bool(false) => {
-                            if target > code_len {
-                                return Err(VmError::InvalidJumpTarget(target));
-                            }
-                            self.frames[frame_idx].ip = target;
+                    let flag = match cond {
+                        Value::Bool(b) => b,
+                        _ => return Err(VmError::TypeMismatch("JumpIfFalse requires Bool")),
+                    };
+                    if !flag {
+                        let code_len = self.current_chunk()?.code.len();
+                        if target > code_len {
+                            return Err(VmError::InvalidJump(target));
                         }
-                        Value::Bool(true) => {}
-                        _ => return Err(VmError::TypeMismatch("condition must be Bool")),
+                        self.frames.last_mut().ok_or(VmError::InvalidIp)?.ip = target;
                     }
                 }
                 Opcode::MatchTag => {
-                    let tag_idx = self.read_u16_from_frame(frame_idx)?;
-                    let expected_tag = self.get_string_constant_from_fn(function_ref, tag_idx)?;
-                    let candidate = *self.stack.last().ok_or(VmError::StackUnderflow)?;
-                    let gc_ref = candidate
+                    let tag_idx = self.read_u16_op()?;
+                    let expected_tag = self.const_string(tag_idx)?;
+                    let v_val = self.pop()?;
+                    let r = v_val
                         .as_gc_ref()
-                        .ok_or(VmError::TypeMismatch("expected variant for tag match"))?;
-                    let matched = match self.heap.get(gc_ref) {
-                        Some(HeapObject::Variant(v)) => v.tag == expected_tag,
-                        _ => {
-                            return Err(VmError::TypeMismatch("expected variant for tag match"))
-                        }
+                        .ok_or(VmError::TypeMismatch("MatchTag requires Variant"))?;
+                    let matched = match self.heap.get(r) {
+                        Some(HeapObject::Variant(vr)) => vr.tag == expected_tag,
+                        _ => return Err(VmError::TypeMismatch("MatchTag requires Variant")),
                     };
                     self.stack.push(Value::Bool(matched));
                 }
+
                 Opcode::Call => {
-                    let arg_count = self.read_u16_from_frame(frame_idx)? as usize;
+                    let arg_count = self.read_u16_op()? as usize;
                     if self.stack.len() < arg_count + 1 {
                         return Err(VmError::StackUnderflow);
                     }
-                    let callee_idx = self.stack.len() - arg_count - 1;
-                    let callee_val = self.stack[callee_idx];
+                    let split_at = self.stack.len() - arg_count;
+                    let args: Vec<Value> = self.stack.drain(split_at..).collect();
+                    let callee_val = self.pop()?;
                     let callee_ref = callee_val.as_gc_ref().ok_or(VmError::NotCallable)?;
 
-                    let (target_fn_ref, arity) = match self.heap.get(callee_ref) {
-                        Some(HeapObject::Function(f)) => (callee_ref, f.function.arity),
-                        Some(HeapObject::Closure(c)) => {
-                            let fn_obj = self
-                                .heap
-                                .get(c.function_ref)
-                                .ok_or(VmError::InvalidHeapRef(c.function_ref))?;
-                            match fn_obj {
-                                HeapObject::Function(f) => (c.function_ref, f.function.arity),
-                                _ => return Err(VmError::NotCallable),
-                            }
-                        }
+                    let fn_ref = match self.heap.get(callee_ref) {
+                        Some(HeapObject::Function(_)) => callee_ref,
+                        Some(HeapObject::Closure(c)) => c.function_ref,
                         _ => return Err(VmError::NotCallable),
                     };
 
-                    if arity != arg_count {
+                    let expected_arity = match self.heap.get(fn_ref) {
+                        Some(HeapObject::Function(f)) => f.function.arity(),
+                        _ => return Err(VmError::NotCallable),
+                    };
+
+                    if args.len() != expected_arity {
                         return Err(VmError::ArityMismatch {
-                            expected: arity,
-                            found: arg_count,
+                            expected: expected_arity,
+                            got: args.len(),
                         });
                     }
 
-                    let new_base = self.locals.len();
-                    for arg_offset in 0..arg_count {
-                        let arg_val = self.stack[callee_idx + 1 + arg_offset];
-                        self.locals.push(arg_val);
-                    }
-                    self.stack.truncate(callee_idx);
+                    let base_slot = self.locals.len();
+                    self.locals.extend(args);
                     self.frames.push(CallFrame {
                         callee_ref,
-                        function_ref: target_fn_ref,
+                        function_ref: fn_ref,
                         ip: 0,
-                        base_slot: new_base,
+                        base_slot,
                     });
                 }
                 Opcode::Return => {
                     let ret_val = self.pop()?;
-                    let finished = self.frames.pop().ok_or(VmError::StackUnderflow)?;
-                    self.locals.truncate(finished.base_slot);
+                    let frame = self.frames.pop().ok_or(VmError::InvalidIp)?;
+                    self.locals.truncate(frame.base_slot);
                     if self.frames.is_empty() {
                         return Ok(ret_val);
                     }
                     self.stack.push(ret_val);
                 }
+
                 Opcode::Halt => {
-                    return Ok(self.stack.pop().unwrap_or(Value::Unit));
+                    let top = self.stack.pop().unwrap_or(Value::Unit);
+                    self.frames.clear();
+                    return Ok(top);
                 }
             }
-
-            self.maybe_collect_gc();
         }
+
+        Ok(Value::Unit)
     }
 
-    fn materialize_constant(&mut self, constant: ConstValue) -> Value {
-        match constant {
-            ConstValue::Int(i) => Value::Int(i),
-            ConstValue::Uint(u) => Value::Uint(u),
-            ConstValue::Float(f) => Value::Float(f),
-            ConstValue::Bool(b) => Value::Bool(b),
-            ConstValue::Unit => Value::Unit,
-            ConstValue::Str(s) => Value::Obj(self.heap.alloc(HeapObject::Str(s))),
-            ConstValue::Function(func) => Value::Obj(self.heap.alloc(HeapObject::Function(
-                FunctionObj {
-                    name: func.chunk.name.clone(),
-                    function: func,
-                },
-            ))),
-            ConstValue::Type(ty) => Value::Obj(self.heap.alloc(HeapObject::Type(ty))),
-        }
-    }
-
-    fn infer_type(&self, val: Value) -> Result<Type, VmError> {
-        match val {
-            Value::Int(_) => Ok(Type::Int),
-            Value::Uint(_) => Ok(Type::Uint),
-            Value::Float(_) => Ok(Type::Float),
-            Value::Bool(_) => Ok(Type::Bool),
-            Value::Unit => Ok(Type::Unit),
-            Value::Obj(r) => match self.heap.get(r).ok_or(VmError::InvalidHeapRef(r))? {
-                HeapObject::Str(_) => Ok(Type::Str),
-                HeapObject::Function(f) => Ok(Type::Callable(f.function.signature.clone())),
-                HeapObject::Upvalue(uv) => self.infer_type(uv.value),
-                HeapObject::Closure(c) => {
-                    let fn_obj = self
-                        .heap
-                        .get(c.function_ref)
-                        .ok_or(VmError::InvalidHeapRef(c.function_ref))?;
-                    match fn_obj {
-                        HeapObject::Function(f) => Ok(Type::Callable(f.function.signature.clone())),
-                        _ => Err(VmError::NotCallable),
-                    }
-                }
-                HeapObject::Struct(s) => Ok(Type::Struct(StructType {
-                    fields: s
-                        .fields
-                        .keys()
-                        .map(|k| (k.clone(), Type::Type))
-                        .collect(),
-                })),
-                HeapObject::Enum(e) => Ok(Type::Enum(EnumType {
-                    variants: e
-                        .variants
-                        .keys()
-                        .map(|k| {
-                            (
-                                k.clone(),
-                                StructType {
-                                    fields: BTreeMap::new(),
-                                },
-                            )
-                        })
-                        .collect(),
-                })),
-                HeapObject::Instance(inst) => match self.heap.get(inst.struct_ref) {
-                    Some(HeapObject::Struct(s)) => Ok(Type::Struct(StructType {
-                        fields: s
-                            .fields
-                            .keys()
-                            .map(|k| (k.clone(), Type::Type))
-                            .collect(),
-                    })),
-                    _ => Ok(Type::Struct(StructType {
-                        fields: BTreeMap::new(),
-                    })),
-                },
-                HeapObject::Variant(vr) => match self.heap.get(vr.enum_type_ref) {
-                    Some(HeapObject::Enum(e)) => Ok(Type::Enum(EnumType {
-                        variants: e
-                            .variants
-                            .keys()
-                            .map(|k| {
-                                (
-                                    k.clone(),
-                                    StructType {
-                                        fields: BTreeMap::new(),
-                                    },
-                                )
-                            })
-                            .collect(),
-                    })),
-                    _ => Ok(Type::Enum(EnumType {
-                        variants: BTreeMap::new(),
-                    })),
-                },
-                HeapObject::Module(_) => Ok(Type::Module),
-                HeapObject::Type(_) => Ok(Type::Type),
-            },
-        }
-    }
-
-    fn extract_str_from_value(&self, val: Value) -> Result<String, VmError> {
-        let gc_ref = val
-            .as_gc_ref()
-            .ok_or(VmError::TypeMismatch("expected string value"))?;
-        self.extract_str_from_ref(gc_ref)
-    }
-
-    fn extract_str_from_ref(&self, gc_ref: GcRef) -> Result<String, VmError> {
-        match self.heap.get(gc_ref) {
-            Some(HeapObject::Str(s)) => Ok(s.clone()),
-            _ => Err(VmError::TypeMismatch("expected string object")),
-        }
-    }
-
-    fn read_u16_from_frame(&mut self, frame_idx: usize) -> Result<u16, VmError> {
-        let function_ref = self.frames[frame_idx].function_ref;
-        let ip = self.frames[frame_idx].ip;
-        let val = match self.heap.get(function_ref) {
-            Some(HeapObject::Function(f)) => f
-                .function
-                .chunk
-                .read_u16(ip)
-                .ok_or(VmError::UnexpectedEndOfBytecode)?,
-            _ => return Err(VmError::NotCallable),
-        };
-        self.frames[frame_idx].ip = ip + 2;
-        Ok(val)
-    }
-
-    fn get_constant_from_fn(&self, function_ref: GcRef, idx: u16) -> Result<ConstValue, VmError> {
-        match self.heap.get(function_ref) {
-            Some(HeapObject::Function(f)) => f
-                .function
-                .chunk
-                .constants
-                .get(idx as usize)
-                .cloned()
-                .ok_or_else(|| VmError::MissingBinding(format!("const#{idx}"))),
-            _ => Err(VmError::NotCallable),
-        }
-    }
-
-    fn get_string_constant_from_fn(
-        &self,
-        function_ref: GcRef,
-        idx: u16,
-    ) -> Result<String, VmError> {
-        match self.get_constant_from_fn(function_ref, idx)? {
-            ConstValue::Str(s) => Ok(s),
-            _ => Err(VmError::TypeMismatch("expected string constant")),
-        }
-    }
-
-    fn pop(&mut self) -> Result<Value, VmError> {
-        self.stack.pop().ok_or(VmError::StackUnderflow)
-    }
-
-    fn collect_roots(&self) -> Vec<GcRef> {
-        let mut roots = Vec::new();
-        for v in &self.stack {
-            if let Some(r) = v.as_gc_ref() {
-                roots.push(r);
-            }
-        }
-        for v in &self.locals {
-            if let Some(r) = v.as_gc_ref() {
-                roots.push(r);
-            }
-        }
-        for v in self.globals.values() {
-            if let Some(r) = v.as_gc_ref() {
-                roots.push(r);
-            }
-        }
-        for f in &self.frames {
-            roots.push(f.callee_ref);
-            roots.push(f.function_ref);
-        }
-        roots
-    }
-
-    fn maybe_collect_gc(&mut self) {
-        if self.heap.should_collect() {
-            let roots = self.collect_roots();
-            self.heap.collect(&roots);
+    fn const_string(&self, idx: u16) -> Result<String, VmError> {
+        let chunk = self.current_chunk()?;
+        match chunk.constants.get(idx as usize) {
+            Some(ConstValue::Str(s)) => Ok(s.clone()),
+            _ => Err(VmError::InvalidConstant(idx)),
         }
     }
 }

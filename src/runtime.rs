@@ -1,3 +1,4 @@
+// src/runtime/value.rs
 //! Runtime values, first-class types, and garbage-collected heap objects in Koma.
 
 use std::collections::BTreeMap;
@@ -20,27 +21,40 @@ pub enum ConstValue {
     Str(String),
     /// Unit value literal.
     Unit,
-    /// Function prototype constant.
+    /// Nameless function prototype constant.
     Function(Function),
+    /// Module constant.
+    Module(Module),
     /// First-class type constant.
     Type(Type),
 }
-
-/// Compiled function definition including parameter count, bytecode chunk, and signature.
+/// Compiled function definition holding signature and bytecode chunk.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
-    /// Expected number of positional arguments.
-    pub arity: usize,
-    /// Bytecode instructions and constants for this function.
-    pub chunk: Chunk,
     /// Callable type signature.
     pub signature: CallableType,
+    /// Bytecode instructions and constants for this function.
+    pub chunk: Chunk,
+}
+
+impl Function {
+    /// Number of parameters expected by this function.
+    pub fn arity(&self) -> usize {
+        self.signature.param_types.len()
+    }
+}
+
+/// Module constant representation in Koma.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Module {
+    /// Mapping from module member name to its [`ConstValue`].
+    pub members: BTreeMap<String, ConstValue>,
 }
 
 /// First-class type representation in Koma.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
-    /// 64-bit integer type.
+    /// Signed 64-bit integer type.
     Int,
     /// Unsigned 64-bit integer type.
     Uint,
@@ -74,8 +88,6 @@ pub struct StructType {
 /// Signature of a callable function or closure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallableType {
-    /// Number of parameters.
-    pub arity: usize,
     /// Ordered parameter types.
     pub param_types: Vec<Type>,
     /// Return type.
@@ -119,8 +131,6 @@ impl Value {
 /// Standalone function value with no captured environment.
 #[derive(Debug, Clone)]
 pub struct FunctionObj {
-    /// Function name.
-    pub name: String,
     /// Underlying compiled [`Function`].
     pub function: Function,
 }
@@ -144,8 +154,6 @@ pub struct ClosureObj {
 /// Struct type/schema object created by `Opcode::MakeStruct`.
 #[derive(Debug, Clone)]
 pub struct StructObj {
-    /// Struct type name.
-    pub name: String,
     /// Mapping from field name to a heap [`GcRef`].
     pub fields: BTreeMap<String, GcRef>,
 }
@@ -153,8 +161,6 @@ pub struct StructObj {
 /// Enum type/schema object created by `Opcode::MakeEnum`.
 #[derive(Debug, Clone)]
 pub struct EnumObj {
-    /// Enum type name.
-    pub name: String,
     /// Mapping from variant tag name to a heap [`GcRef`].
     pub variants: BTreeMap<String, GcRef>,
 }
@@ -182,10 +188,8 @@ pub struct VariantObj {
 /// First-class module value containing bindings created with `:=`.
 #[derive(Debug, Clone)]
 pub struct ModuleObj {
-    /// Module name.
-    pub name: String,
     /// Exported/bound values inside the module.
-    pub bindings: BTreeMap<String, Value>,
+    pub members: BTreeMap<String, Value>,
 }
 
 /// All heap-allocated objects managed by Koma's garbage collector.
@@ -256,7 +260,7 @@ impl HeapObject {
                 }
             }
             HeapObject::Module(m) => {
-                for v in m.bindings.values() {
+                for v in m.members.values() {
                     if let Some(r) = v.as_gc_ref() {
                         roots.push(r);
                     }

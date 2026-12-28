@@ -1,48 +1,930 @@
 //! Debugging utilities for Koma bytecode chunks.
 //! Disassembler emitting human-readable `.kasm` assembly for Koma [`Chunk`]s.
 //! Assembler parsing human-readable `.kasm` text back into a Koma [`Chunk`].
-//!
-//! Supported syntax:
-//! - `.chunk "name"` to name the resulting chunk.
-//! - `.const Int <i64>`, `.const Uint <u64>`, `.const Float <f64>`, `.const Bool <true|false>`,
-//!   `.const Str "<text>"`, `.const Unit`, `.const Type <TypeExpr>`, and
-//!   `.const Function <arity> "<name>" [params: Type,...] -> <ReturnType> ... .endfn`.
-//! - Inline `.fn <arity> "<name>" [params: Type,...] -> <ReturnType> ... .endfn` blocks
-//!   that append a `ConstValue::Function` entry to the current chunk's constant pool.
-//! - Disassembler lines such as `0000  ; line 1  Const 0` or `0003  ; line 1  Add`.
-//! - Hand-written instruction lines such as `Const 0` or `Add` (with optional `;` comments).
-//! - Raw byte directives such as `.byte 0xFF`.
-
+//! The `.kasm` file format follows the [`KASM-SPEC.md`](https://github.com/romishalom/koma/blob/main/KASM-SPEC.md) syntax specification.
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 
-use crate::bytecode::Chunk;
-use crate::bytecode::Opcode;
-use crate::runtime::{CallableType, ConstValue, EnumType, Function, StructType, Type};
+use crate::bytecode::{Chunk, Opcode, MAGIC, VERSION};
+use crate::runtime::{
+    CallableType, ConstValue, EnumType, Function, Module, StructType, Type,
+};
 
-/// Formats a [`Chunk`] into `.kasm` assembly text including its constant pool and instructions.
-pub fn disassemble_chunk(chunk: &Chunk) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(".chunk \"{}\"\n", escape_str(&chunk.name)));
+/// Assembles a `.kasm` source string (`chunk { ... }`) into a [`Chunk`].
+pub fn assemble_chunk(source: &str) -> Result<Chunk, String> {
+    let tokens = tokenize(source)?;
+    let mut parser = Parser::new(&tokens);
+    let chunk = parser.parse_chunk_document()?;
+    parser.expect_eof()?;
+    Ok(chunk)
+}
 
-    for (idx, constant) in chunk.constants.iter().enumerate() {
-        out.push_str(&format!("; const[{idx}]\n"));
-        out.push_str(&format_const_directive(constant));
+/// Parses a `.kasm` type expression.
+pub fn parse_type(input: &str) -> Result<Type, String> {
+    let tokens = tokenize(input)?;
+    let mut parser = Parser::new(&tokens);
+    let ty = parser.parse_type_expr()?;
+    parser.expect_eof()?;
+    Ok(ty)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Colon,
+    Comma,
+    Arrow,
+    At,
+    Ident(String),
+    Str(String),
+    Number(String),
+}
+
+fn tokenize(input: &str) -> Result<Vec<Token>, String> {
+    let mut tokens = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+
+        if ch.is_whitespace() {
+            i += ch_len;
+            continue;
+        }
+
+        if ch == ';' || input[i..].starts_with("//") {
+            while i < bytes.len() && &input[i..i + 1] != "\n" {
+                i += 1;
+            }
+            continue;
+        }
+
+        if input[i..].starts_with("->") {
+            tokens.push(Token::Arrow);
+            i += 2;
+            continue;
+        }
+
+        match ch {
+            '(' => {
+                tokens.push(Token::LParen);
+                i += 1;
+            }
+            ')' => {
+                tokens.push(Token::RParen);
+                i += 1;
+            }
+            '{' => {
+                tokens.push(Token::LBrace);
+                i += 1;
+            }
+            '}' => {
+                tokens.push(Token::RBrace);
+                i += 1;
+            }
+            '[' => {
+                tokens.push(Token::LBracket);
+                i += 1;
+            }
+            ']' => {
+                tokens.push(Token::RBracket);
+                i += 1;
+            }
+            ':' => {
+                tokens.push(Token::Colon);
+                i += 1;
+            }
+            ',' => {
+                tokens.push(Token::Comma);
+                i += 1;
+            }
+            '@' => {
+                tokens.push(Token::At);
+                i += 1;
+            }
+            '"' => {
+                i += 1;
+                let mut s = String::new();
+                let mut closed = false;
+                while i < bytes.len() {
+                    let c = input[i..].chars().next().unwrap();
+                    let c_len = c.len_utf8();
+                    i += c_len;
+                    if c == '"' {
+                        closed = true;
+                        break;
+                    }
+                    if c == '\\' {
+                        if i >= bytes.len() {
+                            return Err("unterminated escape in string literal".to_string());
+                        }
+                        let esc = input[i..].chars().next().unwrap();
+                        i += esc.len_utf8();
+                        match esc {
+                            '"' => s.push('"'),
+                            '\\' => s.push('\\'),
+                            'n' => s.push('\n'),
+                            'r' => s.push('\r'),
+                            't' => s.push('\t'),
+                            other => s.push(other),
+                        }
+                    } else {
+                        s.push(c);
+                    }
+                }
+                if !closed {
+                    return Err("unterminated string literal".to_string());
+                }
+                tokens.push(Token::Str(s));
+            }
+            _ if ch.is_ascii_digit()
+                || (ch == '-'
+                    && input[i + ch_len..]
+                        .chars()
+                        .next()
+                        .is_some_and(|n| n.is_ascii_digit())) =>
+            {
+                let start = i;
+                if ch == '-' {
+                    i += 1;
+                }
+                if input[i..].starts_with("0x") || input[i..].starts_with("0X") {
+                    i += 2;
+                    while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                        i += 1;
+                    }
+                } else {
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b'.' {
+                        let next_is_digit = input[i + 1..]
+                            .chars()
+                            .next()
+                            .is_some_and(|n| n.is_ascii_digit());
+                        if next_is_digit {
+                            i += 1;
+                            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                                i += 1;
+                            }
+                        }
+                    }
+                    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                        let exp_start = i;
+                        i += 1;
+                        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                            i += 1;
+                        }
+                        let digits_start = i;
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                        if i == digits_start {
+                            i = exp_start;
+                        }
+                    }
+                    if i < bytes.len() && bytes[i] == b'u' {
+                        let after_u_is_ident = input[i + 1..]
+                            .chars()
+                            .next()
+                            .is_some_and(|n| n.is_ascii_alphanumeric() || n == '_');
+                        if !after_u_is_ident {
+                            i += 1;
+                        }
+                    }
+                }
+                tokens.push(Token::Number(input[start..i].to_string()));
+            }
+            _ if ch.is_ascii_alphabetic() || ch == '_' => {
+                let start = i;
+                while i < bytes.len() {
+                    let c = input[i..].chars().next().unwrap();
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        i += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(Token::Ident(input[start..i].to_string()));
+            }
+            other => {
+                return Err(format!("unexpected character `{other}` in .kasm input"));
+            }
+        }
     }
 
+    Ok(tokens)
+}
+
+struct Parser<'a> {
+    tokens: &'a [Token],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(tokens: &'a [Token]) -> Self {
+        Self { tokens, pos: 0 }
+    }
+
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn peek_second(&self) -> Option<&Token> {
+        self.tokens.get(self.pos + 1)
+    }
+
+    fn next(&mut self) -> Option<&Token> {
+        let tok = self.tokens.get(self.pos);
+        if tok.is_some() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn expect_eof(&self) -> Result<(), String> {
+        if self.pos < self.tokens.len() {
+            return Err(format!(
+                "unexpected trailing token `{:?}` at token {}",
+                self.tokens[self.pos], self.pos
+            ));
+        }
+        Ok(())
+    }
+
+    fn expect_lparen(&mut self) -> Result<(), String> {
+        match self.next() {
+            Some(Token::LParen) => Ok(()),
+            other => Err(format!("expected `(`, got `{other:?}`")),
+        }
+    }
+
+    fn expect_rparen(&mut self) -> Result<(), String> {
+        match self.next() {
+            Some(Token::RParen) => Ok(()),
+            other => Err(format!("expected `)`, got `{other:?}`")),
+        }
+    }
+
+    fn expect_lbrace(&mut self) -> Result<(), String> {
+        match self.next() {
+            Some(Token::LBrace) => Ok(()),
+            other => Err(format!("expected `{{`, got `{other:?}`")),
+        }
+    }
+
+    fn expect_rbrace(&mut self) -> Result<(), String> {
+        match self.next() {
+            Some(Token::RBrace) => Ok(()),
+            other => Err(format!("expected `}}`, got `{other:?}`")),
+        }
+    }
+
+    fn expect_lbracket(&mut self) -> Result<(), String> {
+        match self.next() {
+            Some(Token::LBracket) => Ok(()),
+            other => Err(format!("expected `[`, got `{other:?}`")),
+        }
+    }
+
+    fn expect_colon(&mut self) -> Result<(), String> {
+        match self.next() {
+            Some(Token::Colon) => Ok(()),
+            other => Err(format!("expected `:`, got `{other:?}`")),
+        }
+    }
+
+    fn expect_str(&mut self) -> Result<String, String> {
+        match self.next() {
+            Some(Token::Str(s)) => Ok(s.clone()),
+            other => Err(format!("expected string literal, got `{other:?}`")),
+        }
+    }
+
+    fn expect_number(&mut self) -> Result<String, String> {
+        match self.next() {
+            Some(Token::Number(n)) => Ok(n.clone()),
+            other => Err(format!("expected numeric literal, got `{other:?}`")),
+        }
+    }
+
+    fn parse_chunk_document(&mut self) -> Result<Chunk, String> {
+        match self.next() {
+            Some(Token::Ident(kw)) if kw == "chunk" => {}
+            other => return Err(format!("expected `chunk`, got `{other:?}`")),
+        }
+        self.expect_lbrace()?;
+        let chunk = self.parse_chunk_body()?;
+        self.expect_rbrace()?;
+        Ok(chunk)
+    }
+
+    fn parse_chunk_body(&mut self) -> Result<Chunk, String> {
+        let mut chunk = Chunk::new();
+        let mut active_line: usize = 1;
+        let mut labels: HashMap<String, usize> = HashMap::new();
+        let mut fixups: Vec<(usize, String)> = Vec::new();
+
+        while let Some(tok) = self.peek().cloned() {
+            match tok {
+                Token::RBrace => break,
+                Token::Ident(ref name) if matches!(self.peek_second(), Some(Token::Colon)) => {
+                    let label_name = name.clone();
+                    self.next(); // Ident
+                    self.next(); // Colon
+                    if labels.contains_key(&label_name) {
+                        return Err(format!("duplicate label `{label_name}` in chunk"));
+                    }
+                    labels.insert(label_name, chunk.code.len());
+                }
+                Token::Ident(ref kw) if kw == "magic" => {
+                    self.next();
+                    let m = self.expect_str()?;
+                    if m.as_bytes() != MAGIC {
+                        return Err(format!(
+                            "invalid magic `{m}` (expected `{}`)",
+                            std::str::from_utf8(MAGIC).unwrap_or("KOMA")
+                        ));
+                    }
+                }
+                Token::Ident(ref kw) if kw == "version" => {
+                    self.next();
+                    let num = self.expect_number()?;
+                    let ver = num
+                        .parse::<u16>()
+                        .map_err(|e| format!("invalid version `{num}`: {e}"))?;
+                    if ver != VERSION {
+                        return Err(format!("unsupported version `{ver}` (expected `{VERSION}`)"));
+                    }
+                }
+                Token::Ident(ref kw) if kw == "constants" => {
+                    self.next();
+                    let consts = self.parse_constants_list()?;
+                    for c in consts {
+                        chunk.add_constant(c)?;
+                    }
+                }
+                Token::Ident(ref mnemonic) => {
+                    self.next();
+                    if mnemonic == "BYTE" {
+                        let num = self.expect_number()?;
+                        let byte = parse_u8(&num)?;
+                        let line = self.parse_optional_line(active_line)?;
+                        active_line = line;
+                        chunk.write_u8(byte, line);
+                    } else {
+                        let (op, has_operand) = mnemonic_to_opcode(mnemonic)
+                            .ok_or_else(|| format!("unknown instruction mnemonic `{mnemonic}`"))?;
+                        let operand_bytes: Option<[u8; 2]> = if has_operand {
+                            if matches!(op, Opcode::Jump | Opcode::JumpIfFalse)
+                                && matches!(self.peek(), Some(Token::Ident(_)))
+                            {
+                                let label_name = match self.next() {
+                                    Some(Token::Ident(name)) => name.clone(),
+                                    _ => unreachable!(),
+                                };
+                                let operand_offset = chunk.code.len() + 1;
+                                fixups.push((operand_offset, label_name));
+                                Some([0u8, 0u8])
+                            } else {
+                                let num = self.expect_number()?;
+                                Some(parse_u16(&num)?.to_be_bytes())
+                            }
+                        } else {
+                            None
+                        };
+
+                        let line = self.parse_optional_line(active_line)?;
+                        active_line = line;
+                        let byte_len = if has_operand { 3 } else { 1 };
+                        for _ in 0..byte_len {
+                            chunk.lines.push(line);
+                        }
+                        chunk.code.push(op as u8);
+                        if let Some(op_bytes) = operand_bytes {
+                            chunk.code.extend_from_slice(&op_bytes);
+                        }
+                    }
+                }
+                other => {
+                    return Err(format!("unexpected token `{other:?}` in chunk body"));
+                }
+            }
+        }
+
+        for (operand_offset, label_name) in fixups {
+            let target = labels
+                .get(&label_name)
+                .ok_or_else(|| format!("unresolved label `{label_name}`"))?;
+            let target_u16 = u16::try_from(*target).map_err(|_| {
+                format!("label `{label_name}` offset {target} exceeds u16::MAX")
+            })?;
+            let bytes = target_u16.to_be_bytes();
+            chunk.code[operand_offset] = bytes[0];
+            chunk.code[operand_offset + 1] = bytes[1];
+        }
+
+        Ok(chunk)
+    }
+
+    fn parse_optional_line(&mut self, default_line: usize) -> Result<usize, String> {
+        if matches!(self.peek(), Some(Token::At)) {
+            self.next();
+            let num = self.expect_number()?;
+            num.parse::<usize>()
+                .map_err(|e| format!("invalid line number `{num}`: {e}"))
+        } else {
+            Ok(default_line)
+        }
+    }
+
+    fn parse_constants_list(&mut self) -> Result<Vec<ConstValue>, String> {
+        self.expect_lbracket()?;
+        let mut items = Vec::new();
+        while let Some(tok) = self.peek() {
+            if matches!(tok, Token::RBracket) {
+                self.next();
+                return Ok(items);
+            }
+            items.push(self.parse_const_entry()?);
+            if matches!(self.peek(), Some(Token::Comma)) {
+                self.next();
+            } else if !matches!(self.peek(), Some(Token::RBracket)) {
+                return Err(format!(
+                    "expected `,` or `]` in constants list, got `{:?}`",
+                    self.peek()
+                ));
+            }
+        }
+        Err("unterminated `constants [` list".to_string())
+    }
+
+    fn parse_const_entry(&mut self) -> Result<ConstValue, String> {
+        match self.peek().cloned() {
+            Some(Token::Str(s)) => {
+                self.next();
+                Ok(ConstValue::Str(s))
+            }
+            Some(Token::Number(num)) => {
+                self.next();
+                parse_numeric_const(&num)
+            }
+            Some(Token::Ident(kw)) => match kw.as_str() {
+                "true" => {
+                    self.next();
+                    Ok(ConstValue::Bool(true))
+                }
+                "false" => {
+                    self.next();
+                    Ok(ConstValue::Bool(false))
+                }
+                "unit" => {
+                    self.next();
+                    Ok(ConstValue::Unit)
+                }
+                "fn" => {
+                    self.next();
+                    let func = self.parse_fn_const()?;
+                    Ok(ConstValue::Function(func))
+                }
+                "module" => {
+                    self.next();
+                    let m = self.parse_module_const()?;
+                    Ok(ConstValue::Module(m))
+                }
+                "type" => {
+                    self.next();
+                    let ty = self.parse_type_expr()?;
+                    Ok(ConstValue::Type(ty))
+                }
+                other => Err(format!("unexpected identifier `{other}` in constant entry")),
+            },
+            other => Err(format!("unexpected token `{other:?}` in constant entry")),
+        }
+    }
+
+    fn parse_fn_const(&mut self) -> Result<Function, String> {
+        let signature = self.parse_callable_signature()?;
+        self.expect_lbrace()?;
+        let chunk = self.parse_chunk_body()?;
+        self.expect_rbrace()?;
+        Ok(Function { signature, chunk })
+    }
+
+    fn parse_callable_signature(&mut self) -> Result<CallableType, String> {
+        self.expect_lparen()?;
+        self.expect_lbracket()?;
+        let mut param_types = Vec::new();
+        while let Some(tok) = self.peek() {
+            if matches!(tok, Token::RBracket) {
+                self.next();
+                break;
+            }
+            param_types.push(self.parse_type_expr()?);
+            if matches!(self.peek(), Some(Token::Comma)) {
+                self.next();
+            } else if !matches!(self.peek(), Some(Token::RBracket)) {
+                return Err(format!(
+                    "expected `,` or `]` in parameter types, got `{:?}`",
+                    self.peek()
+                ));
+            }
+        }
+        self.expect_rparen()?;
+        match self.next() {
+            Some(Token::Arrow) => {}
+            other => return Err(format!("expected `->` in callable signature, got `{other:?}`")),
+        }
+        let return_type = Box::new(self.parse_type_expr()?);
+        Ok(CallableType {
+            param_types,
+            return_type,
+        })
+    }
+
+    fn parse_module_const(&mut self) -> Result<Module, String> {
+        self.expect_lbrace()?;
+        let mut members = BTreeMap::new();
+        while let Some(tok) = self.peek() {
+            if matches!(tok, Token::RBrace) {
+                self.next();
+                return Ok(Module { members });
+            }
+            let member = self.expect_str()?;
+            self.expect_colon()?;
+            let val = self.parse_const_entry()?;
+            members.insert(member, val);
+            if matches!(self.peek(), Some(Token::Comma)) {
+                self.next();
+            } else if !matches!(self.peek(), Some(Token::RBrace)) {
+                return Err(format!(
+                    "expected `,` or `}}` in module constant, got `{:?}`",
+                    self.peek()
+                ));
+            }
+        }
+        Err("unterminated `module {` block".to_string())
+    }
+
+    fn parse_type_expr(&mut self) -> Result<Type, String> {
+        match self.next() {
+            Some(Token::Ident(name)) => match name.as_str() {
+                "int" => Ok(Type::Int),
+                "uint" => Ok(Type::Uint),
+                "float" => Ok(Type::Float),
+                "bool" => Ok(Type::Bool),
+                "str" => Ok(Type::Str),
+                "unit" => Ok(Type::Unit),
+                "module" => Ok(Type::Module),
+                "type" => Ok(Type::Type),
+                "fn" => Ok(Type::Callable(self.parse_callable_signature()?)),
+                "struct" => {
+                    self.expect_lbrace()?;
+                    let mut fields = BTreeMap::new();
+                    while let Some(tok) = self.peek() {
+                        if matches!(tok, Token::RBrace) {
+                            self.next();
+                            return Ok(Type::Struct(StructType { fields }));
+                        }
+                        let field_name = self.expect_str()?;
+                        self.expect_colon()?;
+                        let field_ty = self.parse_type_expr()?;
+                        fields.insert(field_name, field_ty);
+                        if matches!(self.peek(), Some(Token::Comma)) {
+                            self.next();
+                        } else if !matches!(self.peek(), Some(Token::RBrace)) {
+                            return Err(format!(
+                                "expected `,` or `}}` in struct type, got `{:?}`",
+                                self.peek()
+                            ));
+                        }
+                    }
+                    Err("unterminated `struct {` block".to_string())
+                }
+                "enum" => {
+                    self.expect_lbrace()?;
+                    let mut variants = BTreeMap::new();
+                    while let Some(tok) = self.peek() {
+                        if matches!(tok, Token::RBrace) {
+                            self.next();
+                            return Ok(Type::Enum(EnumType { variants }));
+                        }
+                        let variant_name = self.expect_str()?;
+                        self.expect_colon()?;
+                        self.expect_lbrace()?;
+                        let mut fields = BTreeMap::new();
+                        while let Some(ftok) = self.peek() {
+                            if matches!(ftok, Token::RBrace) {
+                                self.next();
+                                break;
+                            }
+                            let fname = self.expect_str()?;
+                            self.expect_colon()?;
+                            let fty = self.parse_type_expr()?;
+                            fields.insert(fname, fty);
+                            if matches!(self.peek(), Some(Token::Comma)) {
+                                self.next();
+                            } else if !matches!(self.peek(), Some(Token::RBrace)) {
+                                return Err(format!(
+                                    "expected `,` or `}}` in variant payload, got `{:?}`",
+                                    self.peek()
+                                ));
+                            }
+                        }
+                        variants.insert(variant_name, StructType { fields });
+                        if matches!(self.peek(), Some(Token::Comma)) {
+                            self.next();
+                        } else if !matches!(self.peek(), Some(Token::RBrace)) {
+                            return Err(format!(
+                                "expected `,` or `}}` in enum type, got `{:?}`",
+                                self.peek()
+                            ));
+                        }
+                    }
+                    Err("unterminated `enum {` block".to_string())
+                }
+                other => Err(format!("unknown type `{other}`")),
+            },
+            other => Err(format!("expected type expression, got `{other:?}`")),
+        }
+    }
+}
+
+fn parse_numeric_const(raw: &str) -> Result<ConstValue, String> {
+    if let Some(u_digits) = raw.strip_suffix('u') {
+        let val = u_digits
+            .parse::<u64>()
+            .map_err(|e| format!("invalid Uint constant `{raw}`: {e}"))?;
+        return Ok(ConstValue::Uint(val));
+    }
+
+    if raw.contains('.') || raw.contains('e') || raw.contains('E') {
+        let val = raw
+            .parse::<f64>()
+            .map_err(|e| format!("invalid Float constant `{raw}`: {e}"))?;
+        return Ok(ConstValue::Float(val));
+    }
+
+    let val = raw
+        .parse::<i64>()
+        .map_err(|e| format!("invalid Int constant `{raw}`: {e}"))?;
+    Ok(ConstValue::Int(val))
+}
+
+fn parse_u8(raw: &str) -> Result<u8, String> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u8::from_str_radix(hex, 16).map_err(|e| format!("invalid u8 hex `{raw}`: {e}"))
+    } else {
+        raw.parse::<u8>()
+            .map_err(|e| format!("invalid u8 `{raw}`: {e}"))
+    }
+}
+
+fn parse_u16(raw: &str) -> Result<u16, String> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u16::from_str_radix(hex, 16).map_err(|e| format!("invalid u16 hex `{raw}`: {e}"))
+    } else {
+        raw.parse::<u16>()
+            .map_err(|e| format!("invalid u16 `{raw}`: {e}"))
+    }
+}
+
+fn mnemonic_to_opcode(mnemonic: &str) -> Option<(Opcode, bool)> {
+    match mnemonic {
+        "CONST" => Some((Opcode::Const, true)),
+        "POP" => Some((Opcode::Pop, false)),
+        "DUP" => Some((Opcode::Dup, false)),
+        "STORE_LOCAL" => Some((Opcode::StoreLocal, true)),
+        "LOAD_LOCAL" => Some((Opcode::LoadLocal, true)),
+        "STORE_GLOBAL" => Some((Opcode::StoreGlobal, true)),
+        "LOAD_GLOBAL" => Some((Opcode::LoadGlobal, true)),
+        "LOAD_FIELD" => Some((Opcode::LoadField, true)),
+        "STORE_FIELD" => Some((Opcode::StoreField, true)),
+        "ADD" => Some((Opcode::Add, false)),
+        "SUB" => Some((Opcode::Sub, false)),
+        "MUL" => Some((Opcode::Mul, false)),
+        "DIV" => Some((Opcode::Div, false)),
+        "EQ" => Some((Opcode::Eq, false)),
+        "LT" => Some((Opcode::Lt, false)),
+        "NOT" => Some((Opcode::Not, false)),
+        "BIT_AND" => Some((Opcode::BitAnd, false)),
+        "BIT_OR" => Some((Opcode::BitOr, false)),
+        "BIT_XOR" => Some((Opcode::BitXor, false)),
+        "BIT_NOT" => Some((Opcode::BitNot, false)),
+        "SHL" => Some((Opcode::Shl, false)),
+        "SHR" => Some((Opcode::Shr, false)),
+        "MAKE_FUNCTION" => Some((Opcode::MakeFunction, true)),
+        "MAKE_CLOSURE" => Some((Opcode::MakeClosure, true)),
+        "MAKE_STRUCT" => Some((Opcode::MakeStruct, true)),
+        "MAKE_ENUM" => Some((Opcode::MakeEnum, true)),
+        "MAKE_INSTANCE" => Some((Opcode::MakeInstance, true)),
+        "MAKE_VARIANT" => Some((Opcode::MakeVariant, true)),
+        "MAKE_MODULE" => Some((Opcode::MakeModule, true)),
+        "GET_VARIANT_FIELD" => Some((Opcode::GetVariantField, true)),
+        "TYPE_OF" => Some((Opcode::TypeOf, false)),
+        "LOAD_CAPTURE" => Some((Opcode::LoadCapture, true)),
+        "STORE_CAPTURE" => Some((Opcode::StoreCapture, true)),
+        "JUMP" => Some((Opcode::Jump, true)),
+        "JUMP_IF_FALSE" => Some((Opcode::JumpIfFalse, true)),
+        "MATCH_TAG" => Some((Opcode::MatchTag, true)),
+        "CALL" => Some((Opcode::Call, true)),
+        "RETURN" => Some((Opcode::Return, false)),
+        "HALT" => Some((Opcode::Halt, false)),
+        _ => None,
+    }
+}
+/// Formats a [`Chunk`] into a `.kasm` `chunk { ... }` block.
+pub fn disassemble_chunk(chunk: &Chunk) -> String {
+    let mut out = String::from("chunk {\n");
+
     let mut offset = 0usize;
+    let mut prev_line: Option<usize> = None;
+
     while offset < chunk.code.len() {
-        let line = chunk.lines.get(offset).copied().unwrap_or(0);
+        let line = chunk.lines.get(offset).copied().unwrap_or(1);
+        let line_suffix = if prev_line == Some(line) {
+            String::new()
+        } else {
+            prev_line = Some(line);
+            format!(" @{line}")
+        };
+
         let raw = chunk.code[offset];
         let Some(op) = Opcode::from_u8(raw) else {
-            out.push_str(&format!(
-                "  {offset:04}  ; line {line}  .byte 0x{raw:02X}\n"
-            ));
+            out.push_str(&format!("  BYTE {raw}{line_suffix}\n"));
             offset += 1;
             continue;
         };
 
-        match op {
-            Opcode::Const
+        let mnemonic = opcode_to_mnemonic(op);
+        if opcode_has_u16_operand(op) {
+            if let Some(operand) = chunk.read_u16(offset + 1) {
+                out.push_str(&format!("  {mnemonic} {operand}{line_suffix}\n"));
+                offset += 3;
+            } else {
+                out.push_str(&format!("  BYTE {raw}{line_suffix}\n"));
+                offset += 1;
+            }
+        } else {
+            out.push_str(&format!("  {mnemonic}{line_suffix}\n"));
+            offset += 1;
+        }
+    }
+
+    if !chunk.constants.is_empty() {
+        out.push_str("\n  constants [\n");
+        let last_idx = chunk.constants.len() - 1;
+        for (idx, constant) in chunk.constants.iter().enumerate() {
+            let formatted = format_const_entry(constant, 4);
+            let comma = if idx < last_idx { "," } else { "" };
+            out.push_str(&format!("{formatted}{comma}\n"));
+        }
+        out.push_str("  ]\n");
+    }
+
+    out.push_str("}\n");
+    out
+}
+
+fn format_const_entry(constant: &ConstValue, indent: usize) -> String {
+    let pad = " ".repeat(indent);
+    match constant {
+        ConstValue::Int(i) => format!("{pad}{i}"),
+        ConstValue::Uint(u) => format!("{pad}{u}u"),
+        ConstValue::Float(f) => format!("{pad}{}", format_float(*f)),
+        ConstValue::Bool(b) => format!("{pad}{b}"),
+        ConstValue::Str(s) => format!("{pad}\"{}\"", escape_str(s)),
+        ConstValue::Unit => format!("{pad}unit"),
+        ConstValue::Type(ty) => format!("{pad}type {}", format_type(ty)),
+        ConstValue::Function(func) => {
+            let params = func
+                .signature
+                .param_types
+                .iter()
+                .map(format_type)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ret = format_type(&func.signature.return_type);
+            let inner = indent_lines(&disassemble_chunk(&func.chunk), indent);
+            format!("{pad}fn ([{params}]) -> {ret} {{\n{inner}{pad}}}")
+        }
+        ConstValue::Module(m) => format_module_const(m, indent),
+    }
+}
+
+fn format_module_const(m: &Module, indent: usize) -> String {
+    let pad = " ".repeat(indent);
+    if m.members.is_empty() {
+        return format!("{pad}module {{}}");
+    }
+    let inner_pad = " ".repeat(indent + 2);
+    let mut out = format!("{pad}module {{\n");
+    let entries: Vec<_> = m.members.iter().collect();
+    let last = entries.len() - 1;
+    for (idx, (k, v)) in entries.into_iter().enumerate() {
+        let val_str = format_const_entry(v, indent + 4).trim_start().to_string();
+        let comma = if idx < last { "," } else { "" };
+        out.push_str(&format!(
+            "{inner_pad}\"{}\": {val_str}{comma}\n",
+            escape_str(k)
+        ));
+    }
+    out.push_str(&format!("{pad}}}"));
+    out
+}
+
+fn format_type(ty: &Type) -> String {
+    match ty {
+        Type::Int => "int".to_string(),
+        Type::Uint => "uint".to_string(),
+        Type::Float => "float".to_string(),
+        Type::Bool => "bool".to_string(),
+        Type::Str => "str".to_string(),
+        Type::Unit => "unit".to_string(),
+        Type::Module => "module".to_string(),
+        Type::Type => "type".to_string(),
+        Type::Callable(sig) => {
+            let params = sig
+                .param_types
+                .iter()
+                .map(format_type)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ret = format_type(&sig.return_type);
+            format!("fn ([{params}]) -> {ret}")
+        }
+        Type::Struct(st) => format_struct_type(st),
+        Type::Enum(et) => format_enum_type(et),
+    }
+}
+
+fn format_struct_type(st: &StructType) -> String {
+    let fields = st
+        .fields
+        .iter()
+        .map(|(k, v)| format!("\"{}\": {}", escape_str(k), format_type(v)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("struct {{ {fields} }}")
+}
+
+fn format_enum_type(et: &EnumType) -> String {
+    let variants = et
+        .variants
+        .iter()
+        .map(|(tag, st)| format!("\"{}\": {}", escape_str(tag), format_struct_type(st)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("enum {{ {variants} }}")
+}
+
+fn format_float(f: f64) -> String {
+    let s = f.to_string();
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+fn indent_lines(block: &str, indent: usize) -> String {
+    let lines: Vec<&str> = block.lines().collect();
+    if lines.len() <= 2 {
+        return String::new();
+    }
+    let pad = " ".repeat(indent + 2);
+    lines[1..lines.len() - 1]
+        .iter()
+        .map(|l| {
+            let trimmed = l.strip_prefix("  ").unwrap_or(l);
+            if trimmed.is_empty() {
+                String::new()
+            } else {
+                format!("{pad}{trimmed}\n")
+            }
+        })
+        .collect()
+}
+
+fn escape_str(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t")
+}
+
+fn opcode_has_u16_operand(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::Const
             | Opcode::StoreLocal
             | Opcode::LoadLocal
             | Opcode::StoreGlobal
@@ -62,726 +944,50 @@ pub fn disassemble_chunk(chunk: &Chunk) -> String {
             | Opcode::Jump
             | Opcode::JumpIfFalse
             | Opcode::MatchTag
-            | Opcode::Call => {
-                if let Some(operand) = chunk.read_u16(offset + 1) {
-                    out.push_str(&format!(
-                        "  {offset:04}  ; line {line}  {op:?} {operand}\n"
-                    ));
-                    offset += 3;
-                } else {
-                    out.push_str(&format!(
-                        "  {offset:04}  ; line {line}  {op:?} <TRUNCATED>\n"
-                    ));
-                    break;
-                }
-            }
-            Opcode::Pop
-            | Opcode::Dup
-            | Opcode::Add
-            | Opcode::Sub
-            | Opcode::Mul
-            | Opcode::Div
-            | Opcode::Eq
-            | Opcode::Lt
-            | Opcode::Not
-            | Opcode::BitAnd
-            | Opcode::BitOr
-            | Opcode::BitXor
-            | Opcode::BitNot
-            | Opcode::Shl
-            | Opcode::Shr
-            | Opcode::TypeOf
-            | Opcode::Return
-            | Opcode::Halt => {
-                out.push_str(&format!("  {offset:04}  ; line {line}  {op:?}\n"));
-                offset += 1;
-            }
-        }
-    }
-
-    out
+            | Opcode::Call
+    )
 }
 
-fn format_const_directive(constant: &ConstValue) -> String {
-    match constant {
-        ConstValue::Int(i) => format!(".const Int {i}\n"),
-        ConstValue::Uint(u) => format!(".const Uint {u}\n"),
-        ConstValue::Float(f) => format!(".const Float {f}\n"),
-        ConstValue::Bool(b) => format!(".const Bool {b}\n"),
-        ConstValue::Str(s) => format!(".const Str \"{}\"\n", escape_str(s)),
-        ConstValue::Unit => ".const Unit\n".to_string(),
-        ConstValue::Type(ty) => format!(".const Type {}\n", format_type(ty)),
-        ConstValue::Function(func) => {
-            let params = func
-                .signature
-                .param_types
-                .iter()
-                .map(format_type)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let ret = format_type(&func.signature.return_type);
-            let mut s = format!(
-                ".fn {} \"{}\" params: {} -> {}\n",
-                func.arity,
-                escape_str(&func.chunk.name),
-                params,
-                ret
-            );
-            s.push_str(&disassemble_chunk(&func.chunk));
-            s.push_str(".endfn\n");
-            s
-        }
-    }
-}
-
-fn format_type(ty: &Type) -> String {
-    match ty {
-        Type::Int => "Int".to_string(),
-        Type::Uint => "Uint".to_string(),
-        Type::Float => "Float".to_string(),
-        Type::Bool => "Bool".to_string(),
-        Type::Str => "Str".to_string(),
-        Type::Unit => "Unit".to_string(),
-        Type::Module => "Module".to_string(),
-        Type::Type => "Type".to_string(),
-        Type::Struct(st) => format!("Struct {}", format_struct_type(st)),
-        Type::Enum(et) => format!("Enum {}", format_enum_type(et)),
-        Type::Callable(sig) => {
-            let params = sig
-                .param_types
-                .iter()
-                .map(format_type)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let ret = format_type(&sig.return_type);
-            format!("Callable({}; [{}]) -> {}", sig.arity, params, ret)
-        }
-    }
-}
-
-fn format_struct_type(st: &StructType) -> String {
-    let fields = st
-        .fields
-        .iter()
-        .map(|(k, v)| format!("{k}: {}", format_type(v)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{{ {fields} }}")
-}
-
-fn format_enum_type(et: &EnumType) -> String {
-    let variants = et
-        .variants
-        .iter()
-        .map(|(tag, st)| {
-            if st.fields.is_empty() {
-                tag.clone()
-            } else {
-                format!("{tag} {}", format_struct_type(st))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{{ {variants} }}")
-}
-
-fn escape_str(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
-}
-
-/// Assembles `.kasm` source text into a [`Chunk`].
-pub fn assemble_chunk(source: &str) -> Result<Chunk, String> {
-    let lines: Vec<&str> = source.lines().collect();
-    let (chunk, next_idx) = assemble_chunk_from_lines(&lines, 0, None, "unnamed")?;
-    if next_idx < lines.len() {
-        return Err(format!(
-            "line {}: unexpected `.endfn` outside of a function block",
-            next_idx + 1
-        ));
-    }
-    Ok(chunk)
-}
-
-fn assemble_chunk_from_lines(
-    lines: &[&str],
-    start_idx: usize,
-    stop_at_endfn: Option<usize>,
-    default_name: &str,
-) -> Result<(Chunk, usize), String> {
-    let mut chunk = Chunk::new(default_name);
-    let mut current_line = 1usize;
-    let mut idx = start_idx;
-
-    while idx < lines.len() {
-        let line_no = idx + 1;
-        let trimmed = lines[idx].trim();
-
-        if trimmed == ".endfn" {
-            if let Some(_) = stop_at_endfn {
-                return Ok((chunk, idx + 1));
-            }
-            return Err(format!(
-                "line {line_no}: unexpected `.endfn` without matching `.fn`"
-            ));
-        }
-
-        if trimmed.is_empty() || trimmed.starts_with(';') {
-            idx += 1;
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix(".chunk") {
-            let name = parse_quoted_str(rest.trim())
-                .map_err(|e| format!("line {line_no}: invalid .chunk name: {e}"))?;
-            chunk.name = name;
-            idx += 1;
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix(".fn") {
-            let (func, end_idx) = parse_fn_block(lines, idx + 1, rest.trim())
-                .map_err(|e| format!("line {line_no}: invalid .fn block: {e}"))?;
-            chunk
-                .add_constant(ConstValue::Function(func))
-                .map_err(|e| format!("line {line_no}: {e}"))?;
-            idx = end_idx;
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix(".const") {
-            let spec = rest.trim();
-            if let Some(fn_sig) = spec.strip_prefix("Function") {
-                let (func, end_idx) = parse_fn_block(lines, idx + 1, fn_sig.trim())
-                    .map_err(|e| format!("line {line_no}: invalid .const Function: {e}"))?;
-                chunk
-                    .add_constant(ConstValue::Function(func))
-                    .map_err(|e| format!("line {line_no}: {e}"))?;
-                idx = end_idx;
-                continue;
-            }
-
-            let constant = parse_const(spec)
-                .map_err(|e| format!("line {line_no}: invalid .const directive: {e}"))?;
-            chunk
-                .add_constant(constant)
-                .map_err(|e| format!("line {line_no}: {e}"))?;
-            idx += 1;
-            continue;
-        }
-
-        let (src_line, instr_part) = strip_disasm_prefix(trimmed, current_line);
-        current_line = src_line;
-
-        let instr = strip_trailing_comment(instr_part).trim();
-        if instr.is_empty() {
-            idx += 1;
-            continue;
-        }
-
-        if let Some(byte_str) = instr.strip_prefix(".byte") {
-            let byte = parse_u8(byte_str.trim())
-                .map_err(|e| format!("line {line_no}: invalid .byte value: {e}"))?;
-            chunk.write_u8(byte, src_line);
-            idx += 1;
-            continue;
-        }
-
-        let mut parts = instr.split_whitespace();
-        let mnemonic = parts
-            .next()
-            .ok_or_else(|| format!("line {line_no}: missing instruction mnemonic"))?;
-        let operand_str = parts.next();
-
-        if parts.next().is_some() {
-            return Err(format!(
-                "line {line_no}: unexpected extra token after `{mnemonic}`"
-            ));
-        }
-
-        let (opcode, takes_u16) = parse_opcode(mnemonic)
-            .ok_or_else(|| format!("line {line_no}: unknown opcode `{mnemonic}`"))?;
-
-        if takes_u16 {
-            let raw_op = operand_str.ok_or_else(|| {
-                format!("line {line_no}: opcode `{mnemonic}` requires a u16 operand")
-            })?;
-            let operand = parse_u16(raw_op)
-                .map_err(|e| format!("line {line_no}: invalid operand for `{mnemonic}`: {e}"))?;
-            chunk.write_u8(opcode as u8, src_line);
-            chunk.write_u16(operand, src_line);
-        } else {
-            if operand_str.is_some() {
-                return Err(format!(
-                    "line {line_no}: opcode `{mnemonic}` does not take an operand"
-                ));
-            }
-            chunk.write_u8(opcode as u8, src_line);
-        }
-
-        idx += 1;
-    }
-
-    if stop_at_endfn.is_some() {
-        return Err("unterminated `.fn` block (missing `.endfn`)".to_string());
-    }
-
-    Ok((chunk, idx))
-}
-
-/// Parses `.fn <arity> "<name>" [params: Type,...] -> <ReturnType>` up to `.endfn`.
-fn parse_fn_block(
-    lines: &[&str],
-    body_start_idx: usize,
-    header: &str,
-) -> Result<(Function, usize), String> {
-    let mut parts = header.splitn(2, char::is_whitespace);
-    let arity_str = parts.next().filter(|s| !s.is_empty()).ok_or("missing arity")?;
-    let arity = arity_str
-        .parse::<usize>()
-        .map_err(|e| format!("invalid arity `{arity_str}`: {e}"))?;
-
-    let after_arity = parts.next().map(str::trim).unwrap_or("");
-    let (name, rest_sig) = if after_arity.starts_with('"') {
-        take_quoted_str(after_arity)?
-    } else {
-        ("anonymous".to_string(), after_arity)
-    };
-
-    let signature = parse_fn_signature(arity, rest_sig.trim())?;
-    let (mut body_chunk, next_idx) =
-        assemble_chunk_from_lines(lines, body_start_idx, Some(body_start_idx), &name)?;
-    body_chunk.name = name;
-
-    Ok((
-        Function {
-            arity,
-            chunk: body_chunk,
-            signature,
-        },
-        next_idx,
-    ))
-}
-
-fn parse_fn_signature(arity: usize, sig_str: &str) -> Result<CallableType, String> {
-    if sig_str.is_empty() {
-        return Ok(CallableType {
-            arity,
-            param_types: Vec::new(),
-            return_type: Box::new(Type::Unit),
-        });
-    }
-
-    let (params_part, ret_part) = if let Some((lhs, rhs)) = sig_str.split_once("->") {
-        (lhs.trim(), Some(rhs.trim()))
-    } else {
-        (sig_str, None)
-    };
-
-    let mut param_types = Vec::new();
-    if !params_part.is_empty() {
-        let params_clean = params_part
-            .strip_prefix("params:")
-            .map(str::trim)
-            .unwrap_or(params_part);
-        if !params_clean.is_empty() {
-            for raw_ty in split_top_level(params_clean, ',')? {
-                let t = raw_ty.trim();
-                if !t.is_empty() {
-                    param_types.push(parse_type(t)?);
-                }
-            }
-        }
-    }
-
-    let return_type = match ret_part {
-        Some(r) if !r.is_empty() => Box::new(parse_type(r)?),
-        _ => Box::new(Type::Unit),
-    };
-
-    Ok(CallableType {
-        arity,
-        param_types,
-        return_type,
-    })
-}
-
-/// Parses a [`Type`] expression:
-/// - Primitives / built-ins: `Int`, `Uint`, `Float`, `Bool`, `Str`, `Unit`, `Module`, `Type`
-/// - `Struct { field: Type, ... }`
-/// - `Enum { Variant { field: Type, ... }, ... }`
-/// - `Callable(arity; [ParamTypes...]) -> ReturnType`
-pub fn parse_type(input: &str) -> Result<Type, String> {
-    let s = input.trim();
-    match s {
-        "Int" => return Ok(Type::Int),
-        "Uint" => return Ok(Type::Uint),
-        "Float" => return Ok(Type::Float),
-        "Bool" => return Ok(Type::Bool),
-        "Str" => return Ok(Type::Str),
-        "Unit" => return Ok(Type::Unit),
-        "Module" => return Ok(Type::Module),
-        "Type" => return Ok(Type::Type),
-        _ => {}
-    }
-
-    if let Some(rest) = s.strip_prefix("Struct") {
-        let inner = extract_braced_body(rest.trim())?;
-        let mut fields = BTreeMap::new();
-        if !inner.trim().is_empty() {
-            for entry in split_top_level(inner, ',')? {
-                let (k, v) = entry
-                    .split_once(':')
-                    .ok_or_else(|| format!("invalid struct field `{entry}` (expected `name: Type`)"))?;
-                fields.insert(k.trim().to_string(), parse_type(v.trim())?);
-            }
-        }
-        return Ok(Type::Struct(StructType { fields }));
-    }
-
-    if let Some(rest) = s.strip_prefix("Enum") {
-        let inner = extract_braced_body(rest.trim())?;
-        let mut variants = BTreeMap::new();
-        if !inner.trim().is_empty() {
-            for entry in split_top_level(inner, ',')? {
-                let e = entry.trim();
-                if let Some((tag_part, brace_part)) = e.split_once('{') {
-                    let tag = tag_part.trim().to_string();
-                    let payload_inner = brace_part
-                        .strip_suffix('}')
-                        .ok_or_else(|| format!("unclosed payload braces in variant `{e}`"))?;
-                    let mut fields = BTreeMap::new();
-                    if !payload_inner.trim().is_empty() {
-                        for f in split_top_level(payload_inner, ',')? {
-                            let (fk, ft) = f.split_once(':').ok_or_else(|| {
-                                format!("invalid variant field `{f}` (expected `name: Type`)")
-                            })?;
-                            fields.insert(fk.trim().to_string(), parse_type(ft.trim())?);
-                        }
-                    }
-                    variants.insert(tag, StructType { fields });
-                } else {
-                    variants.insert(
-                        e.to_string(),
-                        StructType {
-                            fields: BTreeMap::new(),
-                        },
-                    );
-                }
-            }
-        }
-        return Ok(Type::Enum(EnumType { variants }));
-    }
-
-    if let Some(rest) = s.strip_prefix("Callable") {
-        let rest = rest.trim();
-        let inner = rest
-            .strip_prefix('(')
-            .ok_or_else(|| format!("invalid Callable type `{s}`"))?;
-        let close_idx = find_matching_delim(inner, '(', ')')?;
-        let inside = &inner[..close_idx];
-        let after_paren = inner[close_idx + 1..].trim();
-
-        let (arity_str, params_str) = inside
-            .split_once(';')
-            .ok_or_else(|| format!("Callable requires `arity; [params]` inside `(...)`, got `{inside}`"))?;
-        let arity = arity_str
-            .trim()
-            .parse::<usize>()
-            .map_err(|e| format!("invalid Callable arity `{arity_str}`: {e}"))?;
-
-        let params_trimmed = params_str.trim();
-        let params_bracket_inner = params_trimmed
-            .strip_prefix('[')
-            .and_then(|p| p.strip_suffix(']'))
-            .ok_or_else(|| format!("Callable params must be in `[...]`, got `{params_trimmed}`"))?;
-
-        let mut param_types = Vec::new();
-        if !params_bracket_inner.trim().is_empty() {
-            for pt in split_top_level(params_bracket_inner, ',')? {
-                param_types.push(parse_type(pt.trim())?);
-            }
-        }
-
-        let ret_str = after_paren
-            .strip_prefix("->")
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .ok_or_else(|| format!("Callable requires `-> ReturnType`, got `{s}`"))?;
-
-        return Ok(Type::Callable(CallableType {
-            arity,
-            param_types,
-            return_type: Box::new(parse_type(ret_str)?),
-        }));
-    }
-
-    Err(format!("unknown type expression `{s}`"))
-}
-
-fn extract_braced_body(s: &str) -> Result<&str, String> {
-    let inner = s
-        .strip_prefix('{')
-        .ok_or_else(|| format!("expected `{{...}}`, got `{s}`"))?;
-    let end = find_matching_delim(inner, '{', '}')?;
-    if !inner[end + 1..].trim().is_empty() {
-        return Err(format!("trailing tokens after `}}` in `{s}`"));
-    }
-    Ok(&inner[..end])
-}
-
-fn find_matching_delim(s: &str, open: char, close: char) -> Result<usize, String> {
-    let mut depth = 1usize;
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (idx, ch) in s.char_indices() {
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_quotes = false;
-            }
-            continue;
-        }
-        if ch == '"' {
-            in_quotes = true;
-        } else if ch == open {
-            depth += 1;
-        } else if ch == close {
-            depth -= 1;
-            if depth == 0 {
-                return Ok(idx);
-            }
-        }
-    }
-    Err(format!("unclosed delimiter `{open}`"))
-}
-
-fn split_top_level(s: &str, sep: char) -> Result<Vec<&str>, String> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut brace_depth = 0usize;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut in_quotes = false;
-    let mut escaped = false;
-
-    for (idx, ch) in s.char_indices() {
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_quotes = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_quotes = true,
-            '{' => brace_depth += 1,
-            '}' => brace_depth = brace_depth.saturating_sub(1),
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            c if c == sep && brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => {
-                parts.push(&s[start..idx]);
-                start = idx + ch.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    parts.push(&s[start..]);
-    Ok(parts)
-}
-
-/// Strips an optional disassembler prefix of the form `<offset>  ; line <N>  <instruction>`.
-fn strip_disasm_prefix(line: &str, default_line: usize) -> (usize, &str) {
-    let after_offset = line.trim_start_matches(|c: char| c.is_ascii_digit());
-    if after_offset.len() == line.len() {
-        return (default_line, line);
-    }
-
-    let rest = after_offset.trim_start();
-    let Some(after_comment) = rest.strip_prefix("; line ") else {
-        return (default_line, line);
-    };
-
-    let digits_end = after_comment
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(after_comment.len());
-    let (num_str, tail) = after_comment.split_at(digits_end);
-    let parsed_line = num_str.parse::<usize>().unwrap_or(default_line);
-    (parsed_line, tail.trim_start())
-}
-
-/// Strips a `; ...` comment outside of string quotes.
-fn strip_trailing_comment(line: &str) -> &str {
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_quotes = false;
-            }
-        } else if ch == '"' {
-            in_quotes = true;
-        } else if ch == ';' {
-            return &line[..idx];
-        }
-    }
-    line
-}
-
-fn parse_const(spec: &str) -> Result<ConstValue, String> {
-    let mut parts = spec.splitn(2, char::is_whitespace);
-    let kind = parts.next().ok_or("missing constant kind")?;
-    let val_str = parts.next().map(str::trim).unwrap_or("");
-
-    match kind {
-        "Int" => {
-            let v = val_str
-                .parse::<i64>()
-                .map_err(|e| format!("invalid Int `{val_str}`: {e}"))?;
-            Ok(ConstValue::Int(v))
-        }
-        "Uint" => {
-            let v = val_str
-                .parse::<u64>()
-                .map_err(|e| format!("invalid Uint `{val_str}`: {e}"))?;
-            Ok(ConstValue::Uint(v))
-        }
-        "Float" => {
-            let v = val_str
-                .parse::<f64>()
-                .map_err(|e| format!("invalid Float `{val_str}`: {e}"))?;
-            Ok(ConstValue::Float(v))
-        }
-        "Bool" => match val_str {
-            "true" => Ok(ConstValue::Bool(true)),
-            "false" => Ok(ConstValue::Bool(false)),
-            _ => Err(format!("invalid Bool `{val_str}` (expected true or false)")),
-        },
-        "Str" => Ok(ConstValue::Str(parse_quoted_str(val_str)?)),
-        "Unit" => {
-            if !val_str.is_empty() {
-                return Err(format!("Unit takes no value, got `{val_str}`"));
-            }
-            Ok(ConstValue::Unit)
-        }
-        "Type" => Ok(ConstValue::Type(parse_type(val_str)?)),
-        other => Err(format!("unsupported constant kind `{other}`")),
-    }
-}
-
-fn take_quoted_str(input: &str) -> Result<(String, &str), String> {
-    let after_open = input
-        .strip_prefix('"')
-        .ok_or_else(|| format!("expected opening `\"` in `{input}`"))?;
-    let mut out = String::new();
-    let mut escaped = false;
-    let mut chars = after_open.char_indices();
-
-    while let Some((idx, ch)) = chars.next() {
-        if escaped {
-            match ch {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                other => return Err(format!("unknown escape `\\{other}`")),
-            }
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            let rest = &after_open[idx + ch.len_utf8()..];
-            return Ok((out, rest));
-        } else {
-            out.push(ch);
-        }
-    }
-
-    Err("unterminated double-quoted string literal".to_string())
-}
-
-fn parse_quoted_str(input: &str) -> Result<String, String> {
-    let (s, rest) = take_quoted_str(input)?;
-    if !rest.trim().is_empty() {
-        return Err(format!("unexpected trailing text after string literal: `{rest}`"));
-    }
-    Ok(s)
-}
-
-fn parse_u8(s: &str) -> Result<u8, String> {
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u8::from_str_radix(hex, 16).map_err(|e| e.to_string())
-    } else {
-        s.parse::<u8>().map_err(|e| e.to_string())
-    }
-}
-
-fn parse_u16(s: &str) -> Result<u16, String> {
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u16::from_str_radix(hex, 16).map_err(|e| e.to_string())
-    } else {
-        s.parse::<u16>().map_err(|e| e.to_string())
-    }
-}
-
-/// Maps an opcode mnemonic to `(Opcode, takes_u16_operand)`.
-fn parse_opcode(name: &str) -> Option<(Opcode, bool)> {
-    match name {
-        "Const" => Some((Opcode::Const, true)),
-        "Pop" => Some((Opcode::Pop, false)),
-        "Dup" => Some((Opcode::Dup, false)),
-        "StoreLocal" => Some((Opcode::StoreLocal, true)),
-        "LoadLocal" => Some((Opcode::LoadLocal, true)),
-        "StoreGlobal" => Some((Opcode::StoreGlobal, true)),
-        "LoadGlobal" => Some((Opcode::LoadGlobal, true)),
-        "LoadField" => Some((Opcode::LoadField, true)),
-        "StoreField" => Some((Opcode::StoreField, true)),
-        "Add" => Some((Opcode::Add, false)),
-        "Sub" => Some((Opcode::Sub, false)),
-        "Mul" => Some((Opcode::Mul, false)),
-        "Div" => Some((Opcode::Div, false)),
-        "Eq" => Some((Opcode::Eq, false)),
-        "Lt" => Some((Opcode::Lt, false)),
-        "Not" => Some((Opcode::Not, false)),
-        "BitAnd" => Some((Opcode::BitAnd, false)),
-        "BitOr" => Some((Opcode::BitOr, false)),
-        "BitXor" => Some((Opcode::BitXor, false)),
-        "BitNot" => Some((Opcode::BitNot, false)),
-        "Shl" => Some((Opcode::Shl, false)),
-        "Shr" => Some((Opcode::Shr, false)),
-        "MakeFunction" => Some((Opcode::MakeFunction, true)),
-        "MakeClosure" => Some((Opcode::MakeClosure, true)),
-        "MakeStruct" => Some((Opcode::MakeStruct, true)),
-        "MakeEnum" => Some((Opcode::MakeEnum, true)),
-        "MakeInstance" => Some((Opcode::MakeInstance, true)),
-        "MakeVariant" => Some((Opcode::MakeVariant, true)),
-        "MakeModule" => Some((Opcode::MakeModule, true)),
-        "GetVariantField" => Some((Opcode::GetVariantField, true)),
-        "TypeOf" => Some((Opcode::TypeOf, false)),
-        "LoadCapture" => Some((Opcode::LoadCapture, true)),
-        "StoreCapture" => Some((Opcode::StoreCapture, true)),
-        "Jump" => Some((Opcode::Jump, true)),
-        "JumpIfFalse" => Some((Opcode::JumpIfFalse, true)),
-        "MatchTag" => Some((Opcode::MatchTag, true)),
-        "Call" => Some((Opcode::Call, true)),
-        "Return" => Some((Opcode::Return, false)),
-        "Halt" => Some((Opcode::Halt, false)),
-        _ => None,
+fn opcode_to_mnemonic(op: Opcode) -> &'static str {
+    match op {
+        Opcode::Const => "CONST",
+        Opcode::Pop => "POP",
+        Opcode::Dup => "DUP",
+        Opcode::StoreLocal => "STORE_LOCAL",
+        Opcode::LoadLocal => "LOAD_LOCAL",
+        Opcode::StoreGlobal => "STORE_GLOBAL",
+        Opcode::LoadGlobal => "LOAD_GLOBAL",
+        Opcode::LoadField => "LOAD_FIELD",
+        Opcode::StoreField => "STORE_FIELD",
+        Opcode::Add => "ADD",
+        Opcode::Sub => "SUB",
+        Opcode::Mul => "MUL",
+        Opcode::Div => "DIV",
+        Opcode::Eq => "EQ",
+        Opcode::Lt => "LT",
+        Opcode::Not => "NOT",
+        Opcode::BitAnd => "BIT_AND",
+        Opcode::BitOr => "BIT_OR",
+        Opcode::BitXor => "BIT_XOR",
+        Opcode::BitNot => "BIT_NOT",
+        Opcode::Shl => "SHL",
+        Opcode::Shr => "SHR",
+        Opcode::MakeFunction => "MAKE_FUNCTION",
+        Opcode::MakeClosure => "MAKE_CLOSURE",
+        Opcode::MakeStruct => "MAKE_STRUCT",
+        Opcode::MakeEnum => "MAKE_ENUM",
+        Opcode::MakeInstance => "MAKE_INSTANCE",
+        Opcode::MakeVariant => "MAKE_VARIANT",
+        Opcode::MakeModule => "MAKE_MODULE",
+        Opcode::GetVariantField => "GET_VARIANT_FIELD",
+        Opcode::TypeOf => "TYPE_OF",
+        Opcode::LoadCapture => "LOAD_CAPTURE",
+        Opcode::StoreCapture => "STORE_CAPTURE",
+        Opcode::Jump => "JUMP",
+        Opcode::JumpIfFalse => "JUMP_IF_FALSE",
+        Opcode::MatchTag => "MATCH_TAG",
+        Opcode::Call => "CALL",
+        Opcode::Return => "RETURN",
+        Opcode::Halt => "HALT",
     }
 }

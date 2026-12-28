@@ -1,0 +1,79 @@
+; Realistic pricing pipeline:
+; 1. Multiply item price by quantity in a loop to build subtotal
+; 2. Apply a 15-unit discount if subtotal is not less than 100
+; 3. Enforce a minimum total floor of 50
+chunk {
+    CONST 0 @1        ; item price = 45
+    STORE_LOCAL 0
+    POP
+
+    CONST 1 @2        ; item count = 3
+    STORE_LOCAL 1
+    POP
+
+    CONST 2 @3        ; running subtotal = 0
+    STORE_LOCAL 2
+    POP
+
+    CONST 2 @4        ; loop counter i = 0
+    STORE_LOCAL 3
+    POP
+
+loop_items:
+    LOAD_LOCAL 3 @7     ; i < item_count?
+    LOAD_LOCAL 1
+    LT
+    JUMP_IF_FALSE check_discount
+
+    LOAD_LOCAL 2 @12    ; subtotal += item_price
+    LOAD_LOCAL 0
+    ADD
+    STORE_LOCAL 2
+    POP
+
+    LOAD_LOCAL 3 @17    ; i += 1
+    CONST 3
+    ADD
+    STORE_LOCAL 3
+    POP
+
+    JUMP loop_items @22
+
+check_discount:
+    LOAD_LOCAL 2 @24    ; if subtotal < 100, skip discount
+    CONST 4
+    LT
+    JUMP_IF_FALSE apply_discount
+    JUMP check_floor
+
+apply_discount:
+    LOAD_LOCAL 2 @30    ; subtotal -= 15
+    CONST 5
+    SUB
+    STORE_LOCAL 2
+    POP
+
+check_floor:
+    LOAD_LOCAL 2 @35    ; if subtotal < 50, clamp to 50
+    CONST 6
+    LT
+    JUMP_IF_FALSE done
+
+    CONST 6 @40
+    STORE_LOCAL 2
+    POP
+
+done:
+    LOAD_LOCAL 2 @44    ; returns 120 for (45 * 3) - 15
+    HALT
+
+    constants [
+        45,
+        3,
+        0,
+        1,
+        100,
+        15,
+        50
+  ]
+}

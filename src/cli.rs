@@ -1,13 +1,13 @@
 //! CLI runner for `koma` supporting `.kbc` and `.kasm` execution,
 //! module loading, assembling, disassembling, help output, and GC/execution stats.
 
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::bytecode::Chunk;
-use crate::debug::assemble_chunk;
-use crate::debug::disassemble_chunk;
+use crate::bytecode::{Chunk, MAGIC};
+use crate::debug::{assemble_chunk, disassemble_chunk};
 use crate::runtime::{HeapObject, ModuleObj, Value};
 use crate::vm::KomaVm;
 
@@ -41,14 +41,13 @@ koma — Koma bytecode virtual machine, assembler, and disassembler
 
 USAGE:
   koma <file.kbc|file.kasm> [OPTIONS]
-  koma --assemble <input.kasm> [OPTIONS]
+  koma -a <input.kasm> [OPTIONS]
   koma -h | --help
 
 INPUTS & MODULES:
-  <file.kbc|file.kasm>       Entry bytecode (.kbc) or assembly (.kasm) file to process
+  <file.kbc|file.kasm>       Entry bytecode (.kbc) or assembly (.kasm) chunk
   -a, --assemble <file.kasm> Assemble a .kasm source file as the target chunk
   -m, --module <name=path>   Load a .kbc or .kasm module into `globals` as `<name>`
-                             (may be passed multiple times)
 
 OUTPUT & EXECUTION OPTIONS:
   --out <path>               Write output by extension (.kbc for binary, .kasm for text)
@@ -58,11 +57,6 @@ OUTPUT & EXECUTION OPTIONS:
   --no-run                   Assemble or disassemble without executing on the VM
   -s, --stats                Print heap live count, GC collections, and reclaimed count
   -h, --help                 Print this help message and exit
-
-EXAMPLES:
-  koma examples/simple.kasm --stats
-  koma --assemble examples/math.kasm --out-kbc /tmp/math.kbc --no-run
-  koma entry.kasm -m math=/tmp/math.kbc --kasm
 "
 }
 
@@ -76,18 +70,10 @@ where
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "-h" | "--help" => {
-                opts.help = true;
-            }
-            "-d" | "--kasm" | "--disasm" => {
-                opts.print_kasm = true;
-            }
-            "--no-run" => {
-                opts.no_run = true;
-            }
-            "-s" | "--stats" => {
-                opts.stats = true;
-            }
+            "-h" | "--help" => opts.help = true,
+            "-d" | "--kasm" | "--disasm" => opts.print_kasm = true,
+            "--no-run" => opts.no_run = true,
+            "-s" | "--stats" => opts.stats = true,
             "-a" | "--assemble" => {
                 if opts.assemble_kasm.is_some() {
                     return Err("`--assemble` specified more than once".to_string());
@@ -140,10 +126,13 @@ where
                 if name.trim().is_empty() || path_str.trim().is_empty() {
                     return Err(format!("invalid module spec `{spec}`; expected `<name=path>`"));
                 }
-                opts.modules.push((name.trim().to_string(), PathBuf::from(path_str.trim())));
+                opts.modules
+                    .push((name.trim().to_string(), PathBuf::from(path_str.trim())));
             }
             other if other.starts_with('-') => {
-                return Err(format!("unknown flag `{other}` (run `koma --help` for usage)"));
+                return Err(format!(
+                    "unknown flag `{other}` (run `koma --help` for usage)"
+                ));
             }
             path => {
                 if opts.entry_file.is_some() {
@@ -161,7 +150,7 @@ where
     Ok(opts)
 }
 
-/// Loads a `.kbc` binary or `.kasm` assembly file into a [`Chunk`].
+/// Loads a `.kbc` binary or `.kasm` assembly file into a nameless [`Chunk`].
 pub fn load_chunk_from_path(path: &Path) -> Result<Chunk, String> {
     let ext = path
         .extension()
@@ -182,7 +171,7 @@ pub fn load_chunk_from_path(path: &Path) -> Result<Chunk, String> {
         _ => {
             let bytes = fs::read(path)
                 .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-            if bytes.starts_with(b"KOMA") {
+            if bytes.starts_with(MAGIC) {
                 Chunk::from_bytes(&bytes)
             } else {
                 let source = String::from_utf8(bytes)
@@ -211,9 +200,7 @@ where
     } else if let Some(entry_path) = &opts.entry_file {
         load_chunk_from_path(entry_path)?
     } else {
-        return Err(
-            "no input file provided; run `koma --help` for usage".to_string(),
-        );
+        return Err("no input file provided; run `koma --help` for usage".to_string());
     };
 
     if let Some(out_kbc_path) = &opts.out_kbc {
@@ -272,8 +259,7 @@ pub fn load_module_into_vm(
     }
 
     let mod_ref = vm.heap.alloc(HeapObject::Module(ModuleObj {
-        name: mod_name.to_string(),
-        bindings: exported,
+        members: exported,
     }));
     vm.globals.insert(mod_name.to_string(), Value::Obj(mod_ref));
     Ok(())

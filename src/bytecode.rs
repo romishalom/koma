@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::runtime::{CallableType, ConstValue, EnumType, Function, StructType, Type};
+use crate::runtime::{CallableType, ConstValue, EnumType, Module, Function, StructType, Type};
 
 /// Virtual machine instruction opcode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +53,7 @@ pub enum Opcode {
     BitNot = 0x2B,
     /// Bitwise shift left on an `Int` or `Uint` value: `Shl`.
     Shl = 0x2C,
-    /// Bitwise arithmetic shift right on an `Int` or `Uint` value: `Shr`.
+    /// Bitwise arithmetic/logical shift right on an `Int` or `Uint` value: `Shr`.
     Shr = 0x2D,
 
     /// Instantiate a standalone function object from a constant `Function`: `MakeFunction(u16)`.
@@ -148,11 +148,9 @@ pub const MAGIC: &[u8; 4] = b"KOMA";
 /// Binary `.kbc` format version.
 pub const VERSION: u16 = 1;
 
-/// Compiled bytecode sequence, constant pool, and source line table.
+/// Nameless compiled bytecode sequence, constant pool, and source line table.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Chunk {
-    /// Name of this chunk (module or function name).
-    pub name: String,
     /// Raw instruction bytes and operands.
     pub code: Vec<u8>,
     /// Constant pool entries.
@@ -162,10 +160,9 @@ pub struct Chunk {
 }
 
 impl Chunk {
-    /// Creates an empty [`Chunk`] with `name`.
-    pub fn new(name: impl Into<String>) -> Self {
+    /// Creates an empty nameless [`Chunk`].
+    pub fn new() -> Self {
         Self {
-            name: name.into(),
             code: Vec::new(),
             constants: Vec::new(),
             lines: Vec::new(),
@@ -205,7 +202,6 @@ impl Chunk {
         let mut out = Vec::with_capacity(64 + self.code.len());
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&VERSION.to_be_bytes());
-        write_str(&mut out, &self.name)?;
 
         let code_len =
             u32::try_from(self.code.len()).map_err(|_| "bytecode too large".to_string())?;
@@ -242,7 +238,6 @@ impl Chunk {
             return Err(format!("unsupported .kbc bytecode version {ver}"));
         }
 
-        let name = read_str(bytes, &mut cursor)?;
         let code_len = read_u32_be(bytes, &mut cursor)? as usize;
         if cursor + code_len > bytes.len() {
             return Err("truncated bytecode stream".to_string());
@@ -263,7 +258,6 @@ impl Chunk {
         }
 
         Ok(Self {
-            name,
             code,
             constants,
             lines,
@@ -317,8 +311,12 @@ fn write_const(out: &mut Vec<u8>, c: &ConstValue) -> Result<(), String> {
             out.push(7);
             write_function(out, func)?;
         }
-        ConstValue::Type(ty) => {
+        ConstValue::Module(m) => {
             out.push(8);
+            write_module(out, m)?;
+        }
+        ConstValue::Type(ty) => {
+            out.push(9);
             write_type(out, ty)?;
         }
     }
@@ -342,13 +340,15 @@ fn read_const(bytes: &[u8], cursor: &mut usize) -> Result<ConstValue, String> {
         5 => Ok(ConstValue::Str(read_str(bytes, cursor)?)),
         6 => Ok(ConstValue::Unit),
         7 => Ok(ConstValue::Function(read_function(bytes, cursor)?)),
-        8 => Ok(ConstValue::Type(read_type(bytes, cursor)?)),
+        8 => Ok(ConstValue::Module(read_module(bytes, cursor)?)),
+        9 => Ok(ConstValue::Type(read_type(bytes, cursor)?)),
         _ => Err(format!("unknown constant tag {tag}")),
     }
 }
 
 fn write_function(out: &mut Vec<u8>, func: &Function) -> Result<(), String> {
-    let arity = u32::try_from(func.arity).map_err(|_| "arity overflow".to_string())?;
+    let arity =
+        u32::try_from(func.signature.param_types.len()).map_err(|_| "arity overflow".to_string())?;
     out.extend_from_slice(&arity.to_be_bytes());
     write_callable_type(out, &func.signature)?;
     let sub = func.chunk.to_bytes()?;
@@ -359,7 +359,7 @@ fn write_function(out: &mut Vec<u8>, func: &Function) -> Result<(), String> {
 }
 
 fn read_function(bytes: &[u8], cursor: &mut usize) -> Result<Function, String> {
-    let arity = read_u32_be(bytes, cursor)? as usize;
+    let _arity = read_u32_be(bytes, cursor)?;
     let signature = read_callable_type(bytes, cursor)?;
     let sub_len = read_u32_be(bytes, cursor)? as usize;
     if *cursor + sub_len > bytes.len() {
@@ -367,15 +367,34 @@ fn read_function(bytes: &[u8], cursor: &mut usize) -> Result<Function, String> {
     }
     let chunk = Chunk::from_bytes(&bytes[*cursor..*cursor + sub_len])?;
     *cursor += sub_len;
-    Ok(Function {
-        arity,
-        chunk,
-        signature,
-    })
+    Ok(Function { signature, chunk })
+}
+
+fn write_module(out: &mut Vec<u8>, m: &Module) -> Result<(), String> {
+    let count =
+        u32::try_from(m.members.len()).map_err(|_| "members count overflow".to_string())?;
+    out.extend_from_slice(&count.to_be_bytes());
+    for (member_name, member_val) in &m.members {
+        write_str(out, member_name)?;
+        write_const(out, member_val)?;
+    }
+    Ok(())
+}
+
+fn read_module(bytes: &[u8], cursor: &mut usize) -> Result<Module, String> {
+    let count = read_u32_be(bytes, cursor)? as usize;
+    let mut members = BTreeMap::new();
+    for _ in 0..count {
+        let member_name = read_str(bytes, cursor)?;
+        let member_val = read_const(bytes, cursor)?;
+        members.insert(member_name, member_val);
+    }
+    Ok(Module { members })
 }
 
 fn write_callable_type(out: &mut Vec<u8>, sig: &CallableType) -> Result<(), String> {
-    let arity = u32::try_from(sig.arity).map_err(|_| "callable arity overflow".to_string())?;
+    let arity =
+        u32::try_from(sig.param_types.len()).map_err(|_| "callable arity overflow".to_string())?;
     out.extend_from_slice(&arity.to_be_bytes());
     let param_len =
         u32::try_from(sig.param_types.len()).map_err(|_| "params length overflow".to_string())?;
@@ -388,7 +407,7 @@ fn write_callable_type(out: &mut Vec<u8>, sig: &CallableType) -> Result<(), Stri
 }
 
 fn read_callable_type(bytes: &[u8], cursor: &mut usize) -> Result<CallableType, String> {
-    let arity = read_u32_be(bytes, cursor)? as usize;
+    let _arity = read_u32_be(bytes, cursor)?;
     let param_len = read_u32_be(bytes, cursor)? as usize;
     let mut param_types = Vec::with_capacity(param_len);
     for _ in 0..param_len {
@@ -396,14 +415,14 @@ fn read_callable_type(bytes: &[u8], cursor: &mut usize) -> Result<CallableType, 
     }
     let return_type = Box::new(read_type(bytes, cursor)?);
     Ok(CallableType {
-        arity,
         param_types,
         return_type,
     })
 }
 
 fn write_struct_type(out: &mut Vec<u8>, st: &StructType) -> Result<(), String> {
-    let count = u32::try_from(st.fields.len()).map_err(|_| "fields count overflow".to_string())?;
+    let count =
+        u32::try_from(st.fields.len()).map_err(|_| "fields count overflow".to_string())?;
     out.extend_from_slice(&count.to_be_bytes());
     for (field_name, field_ty) in &st.fields {
         write_str(out, field_name)?;

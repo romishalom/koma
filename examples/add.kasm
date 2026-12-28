@@ -1,10 +1,16 @@
-.chunk "add"
-.const Int 18
-.const Int 24
+chunk {
+    CONST 0 @1
+    CONST 1
+    ADD
+    STORE_GLOBAL 2
+    POP
+    LOAD_GLOBAL 2 @2
+    ; Expected result: `Int(42)`
+    HALT
 
-Const 0
-Const 1
-Add
-; Expected result: `Int(42)`
-
-Halt
+    constants [
+        18,
+        24,
+        "sum"
+    ]
+}
