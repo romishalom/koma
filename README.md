@@ -2,11 +2,11 @@
 
 [![Rust](https://img.shields.io/badge/language-Rust-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Edition](https://img.shields.io/badge/edition-2021-informational)](https://doc.rust-lang.org/edition-guide/)
-[![Bytecode](https://img.shields.io/badge/bytecode-.kbc%20%28KOMA%29-blue)](#documentation)
+[![Bytecode](https://img.shields.io/badge/bytecode-.kbc-blue)](#documentation)
 [![Assembly](https://img.shields.io/badge/assembly-.kasm-teal)](#documentation)
 [![GC](https://img.shields.io/badge/memory-Mark%20%26%20Sweep%20GC-success)](#features)
 
-A stack-based virtual machine and bytecode toolchain for **Koma**, written in Rust. It executes compiled `.kbc` chunks (`KOMA` magic header), supports closures with shared/mutable upvalues, validates struct and variant schemas at construction time, enforces explicit shift bounds, and disassembles/assembles `.kasm` text with symbolic jump labels and `@<line>` annotations.
+A stack-based virtual machine and bytecode toolchain written in Rust for the **Fuji** programming language and ecosystem. It executes compiled `.kbc` chunks (`KOMA` magic header), supports closures with shared/mutable upvalues, validates struct and variant schemas at construction time, enforces explicit shift bounds, and disassembles/assembles `.kasm` text with symbolic jump labels and `@<line>` annotations.
 
 ---
 
